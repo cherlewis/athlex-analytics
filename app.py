@@ -192,7 +192,16 @@ def grafica(fig):
     st.plotly_chart(fig, use_container_width=True)
 
 # ---------- Pantallas ----------
-pagina = st.sidebar.radio("Menú", ["Inicio", "Actividades", "Sesión", "Evolución", "Ajustes"])
+MENU = {"Inicio": "home", "Actividades": "folder", "Sesión": "directions_run",
+        "Comparar": "compare_arrows", "Evolución": "trending_up", "Ajustes": "settings"}
+
+def ir(destino):
+    st.session_state.pagina = destino
+
+pagina = st.session_state.setdefault("pagina", "Inicio")
+for nombre_menu, icono in MENU.items():
+    st.sidebar.button(nombre_menu, icon=f":material/{icono}:", on_click=ir, args=(nombre_menu,),
+                      type="primary" if nombre_menu == pagina else "tertiary", use_container_width=True)
 if not secreto("SUPABASE_URL"):
     st.sidebar.caption("Guardando en la carpeta local «datos».")
 
@@ -312,6 +321,56 @@ else:
         gps = s["df"].dropna(subset=["position_lat", "position_long"])
         if len(gps) and st.toggle("Mostrar mapa"):
             st.map(pd.DataFrame({"lat": gps.position_lat * 180 / 2**31, "lon": gps.position_long * 180 / 2**31}), size=3)
+
+    elif pagina == "Comparar":
+        st.title("Comparar entrenamientos")
+        filtro = st.radio("Tipo", ["Todos"] + TIPOS, horizontal=True)
+        por_id = {s["id"]: s for s in ses if filtro in ("Todos", s["tipo"])}
+        ids = st.multiselect("Elige 2 o más sesiones", list(por_id), list(por_id)[:2],
+                             format_func=lambda k: etiqueta(por_id[k]), key=f"cmp_{filtro}")
+        if len(ids) < 2:
+            st.info("Elige al menos 2 sesiones.")
+            st.stop()
+        sel = [por_id[k] for k in ids]
+        corto = {s["id"]: f"{s['dt']:%d/%m/%y} {s['nombre'][:18]} ({s['id'][:4]})" for s in sel}
+
+        campos = [("Ritmo (/km)", "ritmo", None), ("FC media", "fc", "{:.0f}"), ("Potencia (W)", "potencia", "{:.0f}"),
+                  ("Eficiencia (EF)", "ef", "{:.3f}"), ("Deriva (%)", "deriva", "{:.1f}"),
+                  ("Tiempo en Z2 (%)", "en_z2", "{:.0f}"), ("Cadencia", "cadencia", "{:.0f}"),
+                  ("Minutos en bloque", "min", "{:.0f}")]
+        tabla = {"Métrica": [c[0] for c in campos]}
+        for s in sel:
+            tabla[corto[s["id"]]] = [ritmo(s["m"][k]) if f is None else num(s["m"][k], f) for _, k, f in campos]
+        st.dataframe(pd.DataFrame(tabla), hide_index=True, use_container_width=True)
+        if len({s["tipo"] for s in sel}) > 1:
+            st.caption("Estás mezclando tipos de entrenamiento: compara las cifras con cuidado.")
+
+        metrica = st.selectbox("Gráfica", ["Frecuencia cardíaca", "Ritmo (min/km)", "Potencia (W)", "Cadencia"])
+        eje = st.radio("Eje horizontal", ["Minutos", "Kilómetros"], horizontal=True)
+        alinear = st.toggle("Alinear por el inicio del primer bloque de trabajo", value=True)
+        curvas = []
+        for s in sel:
+            df = s["df"]
+            x = df.t / 60 if eje == "Minutos" else df.distance / 1000
+            if alinear and s["trabajo_ids"]:
+                ini = s["vueltas"][s["trabajo_ids"][0]]["ini"]
+                x = x - x[df.t >= ini].iloc[0]
+            if metrica == "Frecuencia cardíaca":
+                y = df.fc
+            elif metrica == "Potencia (W)":
+                y = df.power.rolling(15, min_periods=1).mean()
+            elif metrica == "Cadencia":
+                y = df.cadence.where(df.v > 0.5) * 2
+            else:
+                y = 1000 / df.v.where(df.v > 0.5).rolling(15, min_periods=1).mean() / 60
+            desfase = st.slider(f"Desplazar {corto[s['id']]} ({eje.lower()})", -20.0, 20.0, 0.0, 0.25,
+                                key=f"off_{s['id']}_{eje}")
+            curvas.append(pd.DataFrame({eje: x + desfase, metrica: y, "Sesión": corto[s["id"]]}))
+        fig = px.line(pd.concat(curvas), x=eje, y=metrica, color="Sesión")
+        fig.update_layout(legend=dict(orientation="h", y=-0.25), hovermode="x unified")
+        if metrica.startswith("Ritmo"):
+            fig.update_yaxes(autorange="reversed")
+        grafica(fig)
 
     else:
         st.title("Evolución")
