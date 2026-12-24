@@ -1,4 +1,4 @@
-import hashlib, json
+import hashlib, json, os
 from datetime import timedelta
 from pathlib import Path
 import fitdecode
@@ -6,6 +6,9 @@ import numpy as np
 import pandas as pd
 import plotly.express as px
 import streamlit as st
+from dotenv import find_dotenv, load_dotenv
+
+load_dotenv(find_dotenv(usecwd=True))
 
 st.set_page_config(page_title="Analizador Running", page_icon="🏃", layout="wide")
 st.markdown("""<style>
@@ -29,9 +32,14 @@ ETIQUETAS = {
 # ---------- Almacenamiento: Supabase si hay secretos; si no, carpeta local ----------
 def secreto(clave):
     try:
-        return st.secrets.get(clave)
+        valor = st.secrets.get(clave)
     except Exception:
-        return None
+        valor = None
+    return valor or os.getenv(clave)
+
+URL = secreto("SUPABASE_URL")
+KEY = secreto("SUPABASE_KEY") or secreto("SUPABASE_SERVICE_ROLE_KEY") or secreto("SUPABASE_API_KEY")
+BUCKET = secreto("SUPABASE_BUCKET") or "FicherosEntrenamiento"
 
 class Local:
     base = Path("datos")
@@ -44,25 +52,31 @@ class Local:
         p.write_bytes(data)
     def borrar(self, ruta):
         (self.base / ruta).unlink(missing_ok=True)
+    def listar(self, carpeta):
+        return [p.name for p in (self.base / carpeta).glob("*") if p.is_file()]
 
 class Nube:
     def __init__(self):
         from supabase import create_client
-        cli = create_client(secreto("SUPABASE_URL"), secreto("SUPABASE_KEY"))
-        self.b = cli.storage.from_(secreto("SUPABASE_BUCKET") or "entrenos")
+        self.b = create_client(URL, KEY).storage.from_(BUCKET)
+    def listar(self, carpeta):
+        return [o["name"] for o in self.b.list(carpeta, {"limit": 1000})]
     def leer(self, ruta):
         carpeta, _, nombre = ruta.rpartition("/")
-        if nombre not in [o["name"] for o in self.b.list(carpeta, {"limit": 1000})]:
+        if nombre not in self.listar(carpeta):
             return None
         return self.b.download(ruta)  # si falla, se detiene: no se sobrescribe nada
     def guardar(self, ruta, data):
-        self.b.upload(ruta, data, {"upsert": "true"})
+        self.b.upload(ruta, data, {"upsert": "true", "cache-control": "0"})
     def borrar(self, ruta):
         self.b.remove([ruta])
 
 if secreto("APP_PASSWORD") and st.sidebar.text_input("Contraseña", type="password") != secreto("APP_PASSWORD"):
     st.stop()
-store = Nube() if secreto("SUPABASE_URL") else Local()
+if bool(URL) != bool(KEY):
+    st.error("Falta SUPABASE_URL o SUPABASE_KEY en el .env o en los secretos.")
+    st.stop()
+store = Nube() if URL else Local()
 
 def leer_json(ruta):
     b = store.leer(ruta)
@@ -71,8 +85,12 @@ def leer_json(ruta):
 def guardar_json(ruta, obj):
     store.guardar(ruta, json.dumps(obj, ensure_ascii=False).encode())
 
-indice = leer_json("index.json")
-cfg = {**DEFECTO, **leer_json("settings.json")}
+try:
+    indice = leer_json("index.json")
+    cfg = {**DEFECTO, **leer_json("settings.json")}
+except Exception as e:
+    st.error(f"No puedo leer el almacenamiento: {e}")
+    st.stop()
 
 # ---------- Lectura y métricas ----------
 @st.cache_data(show_spinner=False)
@@ -189,7 +207,7 @@ def tarjetas(s):
 def grafica(fig):
     fig.update_layout(template="plotly_dark", paper_bgcolor="rgba(0,0,0,0)",
                       plot_bgcolor="rgba(0,0,0,0)", margin=dict(l=0, r=0, t=30, b=0))
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, width="stretch")
 
 # ---------- Pantallas ----------
 MENU = {"Inicio": "home", "Actividades": "folder", "Sesión": "directions_run",
@@ -201,9 +219,8 @@ def ir(destino):
 pagina = st.session_state.setdefault("pagina", "Inicio")
 for nombre_menu, icono in MENU.items():
     st.sidebar.button(nombre_menu, icon=f":material/{icono}:", on_click=ir, args=(nombre_menu,),
-                      type="primary" if nombre_menu == pagina else "tertiary", use_container_width=True)
-if not secreto("SUPABASE_URL"):
-    st.sidebar.caption("Guardando en la carpeta local «datos».")
+                      type="primary" if nombre_menu == pagina else "tertiary", width="stretch")
+st.sidebar.caption(f"Supabase: {BUCKET}" if URL else "Sin Supabase: carpeta local «datos».")
 
 if pagina == "Ajustes":
     st.title("Ajustes")
@@ -239,6 +256,26 @@ elif pagina == "Actividades":
             guardar_json("index.json", indice)
             st.rerun()
 
+    if st.button("Importar .FIT subidos directamente al bucket"):
+        nuevos = 0
+        for carpeta in ["", "fit"]:
+            for n in store.listar(carpeta):
+                if not n.lower().endswith(".fit") or (carpeta == "fit" and n[:-4] in indice):
+                    continue
+                data = store.leer(f"{carpeta}/{n}" if carpeta else n)
+                i = hashlib.sha1(data).hexdigest()[:16]
+                if i in indice: continue
+                try:
+                    df, vueltas, _ = leer_fit(data)
+                except Exception as e:
+                    st.error(f"{n}: {e}")
+                    continue
+                store.guardar(f"fit/{i}.fit", data)
+                indice[i] = {"nombre": n[:-4], "tipo": bloques_auto(limpiar(df), vueltas)[1], "trabajo": None}
+                nuevos += 1
+        guardar_json("index.json", indice)
+        st.success(f"{nuevos} ficheros importados. Revisa su tipo.")
+
     filtro = st.multiselect("Filtrar por tipo", TIPOS, TIPOS)
     for s in todas():
         if s["tipo"] not in filtro: continue
@@ -262,8 +299,9 @@ elif pagina == "Actividades":
 else:
     ses = todas()
     if not ses:
-        st.title("Hola de nuevo")
-        st.info("Todavía no hay entrenamientos. Súbelos en Actividades.")
+        st.title(pagina)
+        st.info("Todavía no hay entrenamientos guardados.")
+        st.button("Subir entrenamientos", on_click=ir, args=("Actividades",), type="primary")
         st.stop()
 
     if pagina == "Inicio":
@@ -341,7 +379,7 @@ else:
         tabla = {"Métrica": [c[0] for c in campos]}
         for s in sel:
             tabla[corto[s["id"]]] = [ritmo(s["m"][k]) if f is None else num(s["m"][k], f) for _, k, f in campos]
-        st.dataframe(pd.DataFrame(tabla), hide_index=True, use_container_width=True)
+        st.dataframe(pd.DataFrame(tabla), hide_index=True, width="stretch")
         if len({s["tipo"] for s in sel}) > 1:
             st.caption("Estás mezclando tipos de entrenamiento: compara las cifras con cuidado.")
 
