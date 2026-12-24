@@ -67,7 +67,11 @@ class Nube:
             return None
         return self.b.download(ruta)  # si falla, se detiene: no se sobrescribe nada
     def guardar(self, ruta, data):
-        self.b.upload(ruta, data, {"upsert": "true", "cache-control": "0"})
+        try:
+            self.b.upload(ruta, data, {"upsert": "true", "cache-control": "0"})
+        except Exception as e:
+            st.error(f"Supabase no ha permitido guardar «{ruta}» en el bucket «{BUCKET}»: {e}")
+            st.stop()
     def borrar(self, ruta):
         self.b.remove([ruta])
 
