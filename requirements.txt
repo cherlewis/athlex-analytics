@@ -1,7 +1,8 @@
-streamlit>=1.40
+streamlit>=1.50
 fitdecode
 pandas
 numpy
 plotly
 supabase
 tzdata
+python-dotenv
