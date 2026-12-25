@@ -248,6 +248,18 @@ def ritmo(x):
     s = round(x * 60)
     return f"{s // 60}:{s % 60:02d}"
 
+def mmss(x):
+    """Minutos decimales a mm:ss (admite negativos, al alinear sesiones)."""
+    if pd.isna(x): return "–"
+    return ("-" if x * 60 <= -0.5 else "") + ritmo(abs(x))
+
+def eje_ritmo(fig, minimo, maximo):
+    """Marcas del eje vertical como m:ss en lugar de decimales."""
+    if pd.isna(minimo) or pd.isna(maximo): return
+    paso = 0.25 if maximo - minimo <= 2 else 0.5 if maximo - minimo <= 5 else 1.0
+    marcas = np.arange(np.floor(minimo / paso) * paso, maximo + paso, paso)
+    fig.update_yaxes(tickvals=marcas, ticktext=[ritmo(v) for v in marcas])
+
 def num(x, fmt="{:.0f}"):
     return "–" if pd.isna(x) else fmt.format(x)
 
@@ -578,6 +590,14 @@ else:
         df["ritmo"] = 1000 / v / 60
         for col, titulo in [("fc", "Frecuencia cardíaca"), ("ritmo", "Ritmo (min/km)"), ("power", "Potencia (W)"), ("temperature", "Temperatura del reloj (°C)")]:
             fig = px.line(df, x="minuto", y=col, title=titulo, render_mode="svg")
+            if col == "ritmo":
+                valores, formato = [ritmo(y) for y in df[col]], "Ritmo %{customdata[1]} /km"
+            else:
+                valores = [num(y) for y in df[col]]
+                formato = {"fc": "FC %{customdata[1]} ppm", "power": "Potencia %{customdata[1]} W",
+                           "temperature": "%{customdata[1]} °C"}[col]
+            fig.update_traces(customdata=list(zip([mmss(x) for x in df.minuto], valores)),
+                              hovertemplate="Tiempo %{customdata[0]}<br>" + formato + "<extra></extra>")
             for k in s["trabajo_ids"]:
                 l = s["vueltas"][k]
                 fig.add_vrect(x0=l["ini"] / 60, x1=(l["ini"] + l["dur"]) / 60, opacity=0.12, fillcolor="#3b82c4", line_width=0)
@@ -589,6 +609,7 @@ else:
             if col == "ritmo" and df.ritmo.notna().any():
                 rapido, lento = df.ritmo.quantile([0.01, 0.98])
                 fig.update_yaxes(range=[lento + 0.3, rapido - 0.3])  # invertido: rápido arriba
+                eje_ritmo(fig, rapido - 0.3, lento + 0.3)
             grafica(fig)
 
         st.subheader("Vueltas")
@@ -660,10 +681,17 @@ else:
             desfase = st.slider(f"Desplazar {corto[s['id']]} ({eje.lower()})", -20.0, 20.0, 0.0, 0.25,
                                 key=f"off_{s['id']}_{eje}")
             curvas.append(pd.DataFrame({eje: x + desfase, metrica: y, "Sesión": corto[s["id"]]}))
-        fig = px.line(pd.concat(curvas), x=eje, y=metrica, color="Sesión", render_mode="svg")
+        todo = pd.concat(curvas)
+        es_ritmo = metrica.startswith("Ritmo")
+        todo["valor"] = [ritmo(y) + " /km" if es_ritmo else num(y) for y in todo[metrica]]
+        todo["punto"] = [mmss(x) if eje == "Minutos" else f"km {num(x, '{:.2f}')}" for x in todo[eje]]
+        fig = px.line(todo, x=eje, y=metrica, color="Sesión", render_mode="svg", custom_data=["punto", "valor"])
+        fig.update_traces(hovertemplate="%{customdata[1]} · %{customdata[0]}")
+        fig.update_xaxes(hoverformat=".0f" if eje == "Minutos" else ".1f")  # cabecera sin decimales largos
         fig.update_layout(legend=dict(orientation="h", y=-0.25), hovermode="x unified")
         if metrica.startswith("Ritmo"):
             fig.update_yaxes(autorange="reversed")
+            eje_ritmo(fig, todo[metrica].quantile(0.01), todo[metrica].quantile(0.99))
         grafica(fig)
 
     else:
