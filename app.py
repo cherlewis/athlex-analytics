@@ -155,7 +155,7 @@ class NoEsRunning(ValueError):
     pass
 
 no_running = set()  # ids ya guardados que no son de running
-VERSION_RESUMEN = 1  # súbelo si cambias cómo se calculan las métricas
+VERSION_RESUMEN = 2  # súbelo si cambias cómo se calculan las métricas
 
 def parsear(data):
     rec, laps, ses = [], [], {}
@@ -209,9 +209,9 @@ def ef(x):
     x = x.dropna(subset=["v", "fc"])
     return x.v.mean() * 60 / x.fc.mean() if len(x) else np.nan
 
-def deriva(x):
+def deriva(x, minimo=600):
     x = x.dropna(subset=["v", "fc"])
-    if len(x) < 600: return np.nan  # menos de 10 min no es fiable
+    if len(x) < minimo: return np.nan  # muestras insuficientes (1 por segundo)
     m = len(x) // 2
     return (ef(x.iloc[:m]) - ef(x.iloc[m:])) / ef(x.iloc[:m]) * 100
 
@@ -225,7 +225,9 @@ def metricas(df, vueltas, trabajo, tipo, temp_manual=None):
     partes = [p[p.v > 0.5] for p in partes]
     blk = pd.concat(partes)
     if tipo == "Umbral":
-        d = [deriva(p[p.t >= p.t.min() + cfg["cal_serie"] * 60]) for p in partes]
+        # series desde 10 min: se descuenta el inicio ignorado y 10 s de margen
+        minimo = 590 - cfg["cal_serie"] * 60
+        d = [deriva(p[p.t >= p.t.min() + cfg["cal_serie"] * 60], minimo) for p in partes]
         d = [x for x in d if pd.notna(x)]
         der = float(np.mean(d)) if d else np.nan
     else:
