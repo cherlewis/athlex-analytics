@@ -155,7 +155,7 @@ class NoEsRunning(ValueError):
     pass
 
 no_running = set()  # ids ya guardados que no son de running
-VERSION_RESUMEN = 3  # súbelo si cambias cómo se calculan las métricas
+VERSION_RESUMEN = 4  # súbelo si cambias cómo se calculan las métricas
 
 def parsear(data):
     rec, laps, ses = [], [], {}
@@ -263,6 +263,30 @@ def metricas(df, vueltas, trabajo, tipo, temp_manual=None):
             "en_z2": fc.between(cfg["z2_min"], cfg["z2_max"]).mean() * 100,
             "min": len(blk) / 60}
 
+def zonas(df):
+    """Segundos de toda la sesión en suave, medio e intenso (1 registro por segundo)."""
+    fc = df.fc.dropna()
+    corte = max(cfg["z2_max"], cfg["fc_umbral"] - cfg["margen_umbral"] - 1)
+    return [int((fc <= cfg["z2_max"]).sum()), int(((fc > cfg["z2_max"]) & (fc <= corte)).sum()),
+            int((fc > corte).sum())]
+
+def analisis_series(df, vueltas, trabajo):
+    """Una fila por serie, con la bajada de FC en el primer minuto de recuperación."""
+    bloques = [vueltas[k] for k in trabajo if k < len(vueltas)]
+    filas = []
+    for n, l in enumerate(bloques):
+        x = tramo(df, l)
+        x = x[x.v > 0.5]
+        fin = l["ini"] + l["dur"]
+        siguiente = bloques[n + 1]["ini"] if n + 1 < len(bloques) else np.inf
+        baja = np.nan
+        if siguiente >= fin + 65:  # hay al menos un minuto antes de la siguiente serie
+            baja = (df[(df.t >= fin - 10) & (df.t < fin)].fc.mean()
+                    - df[(df.t >= fin + 55) & (df.t < fin + 65)].fc.mean())
+        filas.append({"ritmo": 1000 / x.v.mean() / 60, "fc": x.fc.mean(), "fc_max": x.fc.max(),
+                      "potencia": x.power.mean(), "ef": ef(x), "baja": baja})
+    return pd.DataFrame(filas)
+
 def ritmo(x):
     if pd.isna(x) or not np.isfinite(x): return "–"
     s = round(x * 60)
@@ -311,7 +335,7 @@ def calcular(i):
     m = metricas(df, vueltas, trabajo, e["tipo"], e.get("temp"))
     return {"firma": firma(e), "fecha": d["fecha"].isoformat(), "km": float(df.distance.max() / 1000),
             "trabajo_ids": [int(k) for k in trabajo],
-            "estructura": estructura(vueltas, trabajo, e["tipo"]), "m": {k: float(v) for k, v in m.items()}}
+            "estructura": estructura(vueltas, trabajo, e["tipo"]), "zonas": zonas(df), "m": {k: float(v) for k, v in m.items()}}
 
 def todas():
     try:
@@ -338,7 +362,7 @@ def todas():
             no_running.add(i)
             continue
         lista.append({"id": i, **e, "km": r["km"], "m": r["m"], "trabajo_ids": r["trabajo_ids"],
-                      "estructura": r["estructura"],
+                      "estructura": r["estructura"], "zonas": r["zonas"],
                       "dt": pd.Timestamp(r["fecha"]).tz_convert("Europe/Madrid")})
     return sorted(lista, key=lambda x: x["dt"], reverse=True)
 
@@ -379,7 +403,7 @@ def grafica(fig):
 
 # ---------- Pantallas ----------
 MENU = {"Inicio": "home", "Actividades": "folder", "Sesión": "directions_run",
-        "Comparar": "compare_arrows", "Evolución": "trending_up", "Ajustes": "settings"}
+        "Comparar": "compare_arrows", "Semanas": "calendar_month", "Evolución": "trending_up", "Ajustes": "settings"}
 
 def ir(destino):
     st.session_state.pagina = destino
@@ -638,6 +662,20 @@ else:
                 eje_ritmo(fig, rapido - 0.3, lento + 0.3)
             grafica(fig)
 
+        series = analisis_series(s["df"], s["vueltas"], s["trabajo_ids"])
+        if len(series) >= 2:
+            st.subheader("Análisis de series")
+            a, b = st.columns(2)
+            caida = (series.ritmo.iloc[-1] - series.ritmo.iloc[0]) * 60
+            a.metric("Última serie frente a la primera", num(caida, "{:+.0f} s/km"),
+                     help="Positivo: la última fue más lenta")
+            b.metric("Cambio de FC media", num(series.fc.iloc[-1] - series.fc.iloc[0], "{:+.0f} ppm"))
+            st.dataframe(pd.DataFrame({
+                "Serie": range(1, len(series) + 1), "Ritmo": series.ritmo.map(ritmo),
+                "FC media": series.fc.map(num), "FC máx": series.fc_max.map(num),
+                "W": series.potencia.map(num), "EF": series.ef.map(lambda x: num(x, "{:.3f}")),
+                "Bajada FC en 1 min": series.baja.map(num)}), hide_index=True, width="stretch")
+
         st.subheader("Vueltas")
         filas = []
         for k, l in enumerate(s["vueltas"]):
@@ -660,6 +698,30 @@ else:
         gps = s["df"].dropna(subset=["position_lat", "position_long"])
         if len(gps) and st.toggle("Mostrar mapa"):
             st.map(pd.DataFrame({"lat": gps.position_lat * 180 / 2**31, "lon": gps.position_long * 180 / 2**31}), size=3)
+
+    elif pagina == "Semanas":
+        st.title("Carga semanal")
+        filas = pd.DataFrame([{"Semana": s["dt"].date() - timedelta(days=s["dt"].weekday()), "km": s["km"],
+                               "Sesiones": 1, "Suave": s["zonas"][0] / 3600, "Medio": s["zonas"][1] / 3600,
+                               "Intenso": s["zonas"][2] / 3600} for s in ses])
+        semanas = filas.groupby("Semana").sum()
+        todas_semanas = [d.date() for d in pd.date_range(semanas.index.min(), semanas.index.max(), freq="7D")]
+        semanas = semanas.reindex(todas_semanas, fill_value=0).tail(
+            st.slider("Semanas a mostrar", 4, 52, 12))
+        horas = semanas[["Suave", "Medio", "Intenso"]]
+        total = horas.to_numpy().sum()
+        a, b, c = st.columns(3)
+        a.metric("km por semana (media)", num(semanas.km.mean(), "{:.1f}"))
+        b.metric("Horas por semana (media)", num(total / len(semanas), "{:.1f}"))
+        c.metric("Tiempo suave", num(horas.Suave.sum() / total * 100 if total else np.nan, "{:.0f} %"),
+                 help="FC hasta el máximo de tu Z2. Referencia habitual: en torno al 80 %")
+        eje_x = [f"{d:%d/%m/%y}" for d in semanas.index]
+        grafica(px.bar(x=eje_x, y=semanas.km, title="Kilómetros", labels={"x": "Semana del", "y": "km"}))
+        fig = px.bar(horas.set_axis(eje_x), title="Horas por zona de FC",
+                     color_discrete_map={"Suave": "#2e9e6b", "Medio": "#e0a530", "Intenso": "#d9534f"},
+                     labels={"index": "Semana del", "value": "Horas", "variable": "Zona"})
+        fig.update_traces(hovertemplate="%{x}: %{y:.1f} h")
+        grafica(fig)
 
     elif pagina == "Comparar":
         st.title("Comparar entrenamientos")
@@ -729,13 +791,40 @@ else:
     else:
         st.title("Evolución")
         tipo = st.radio("Tipo", TIPOS, horizontal=True)
-        g = [s for s in ses if s["tipo"] == tipo][::-1]
-        if not g:
+        del_tipo = [x for x in ses if x["tipo"] == tipo][::-1]
+        if not del_tipo:
             st.info("No hay sesiones de este tipo.")
         else:
-            tabla = pd.DataFrame([{"Fecha": s["dt"].date(), "EF": s["m"]["ef"], "Deriva %": s["m"]["deriva"],
-                                   "Ritmo (min/km)": s["m"]["ritmo"], "FC": s["m"]["fc"], "Temp °C": s["m"]["temp"],
-                                   "EF corregido": s["m"]["ef_corr"], "Ritmo corregido": s["m"]["ritmo_corr"]} for s in g])
-            col = st.selectbox("Métrica", list(tabla.columns[1:]))
-            grafica(px.line(tabla, x="Fecha", y=col, markers=True))
-            st.dataframe(tabla.round(3), hide_index=True)
+            nombres = [x["estructura"] for x in del_tipo]
+            grupo = st.selectbox("Entrenamiento", sorted(set(nombres), key=nombres.count, reverse=True) + ["Todos"],
+                                 format_func=lambda g: g if g == "Todos" else f"{g}  ({nombres.count(g)} sesiones)",
+                                 key=f"evo_{tipo}")
+            g = [x for x in del_tipo if grupo in ("Todos", x["estructura"])]
+            corregir = st.toggle("Corregir por temperatura", value=True)
+            suf = "_corr" if corregir else ""
+            fechas = pd.to_datetime([x["dt"].date() for x in g])
+            dias = np.array([(f - fechas[0]).days for f in fechas], dtype=float)
+            if len(g) < 3:
+                st.caption("Hacen falta al menos 3 sesiones para dibujar la tendencia.")
+            for titulo, clave, formato in [("Ritmo (min/km)", "ritmo" + suf, ritmo), ("FC media", "fc", num),
+                                           ("Eficiencia (EF)", "ef" + suf, lambda v: num(v, "{:.3f}")),
+                                           ("Deriva (%)", "deriva", lambda v: num(v, "{:.1f}"))]:
+                y = np.array([x["m"][clave] for x in g], dtype=float)
+                fig = px.line(x=fechas, y=y, markers=True, title=titulo, labels={"x": "Fecha", "y": ""})
+                fig.update_traces(customdata=[formato(v) for v in y],
+                                  hovertemplate="%{x|%d/%m/%Y}: %{customdata}<extra></extra>")
+                ok = np.isfinite(y)
+                if ok.sum() >= 3 and len(set(dias[ok])) >= 2:
+                    recta = np.polyval(np.polyfit(dias[ok], y[ok], 1), dias)
+                    fig.add_scatter(x=fechas, y=recta, mode="lines", line=dict(dash="dash"),
+                                    hoverinfo="skip", showlegend=False)
+                if clave.startswith("ritmo") and ok.any():
+                    fig.update_yaxes(autorange="reversed")
+                    eje_ritmo(fig, y[ok].min(), y[ok].max())
+                grafica(fig)
+            st.dataframe(pd.DataFrame([{"Fecha": f"{x['dt']:%d/%m/%Y}", "Entrenamiento": x["estructura"],
+                                        "Ritmo": ritmo(x["m"]["ritmo" + suf]), "FC": num(x["m"]["fc"]),
+                                        "EF": num(x["m"]["ef" + suf], "{:.3f}"),
+                                        "Deriva %": num(x["m"]["deriva"], "{:.1f}"),
+                                        "Temp °C": num(x["m"]["temp"], "{:.1f}")} for x in g]),
+                         hide_index=True)
