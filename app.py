@@ -58,10 +58,14 @@ class Local:
         (self.base / ruta).unlink(missing_ok=True)
     def bajar(self, ruta):
         return self.leer(ruta)
+    def mover(self, origen, destino):
+        (self.base / origen).rename(self.base / destino)
     def listar(self, carpeta):
         return [p.name for p in (self.base / carpeta).glob("*") if p.is_file()]
 
 class Nube:
+    def mover(self, origen, destino):
+        self.b.move(origen, destino)
     def bajar(self, ruta):  # sin listar antes la carpeta: una petición menos
         try:
             return self.b.download(ruta)
@@ -115,6 +119,31 @@ try:
 except Exception as e:
     st.error(f"No puedo leer el almacenamiento: {e}")
     st.stop()
+
+# ---------- Nombres de fichero en el bucket ----------
+SIGLAS = {"Z2 corto": "Z2-corto", "Z2 tirada larga": "Z2-larga", "Umbral": "Umbral"}
+
+def nombre_fichero(i, fecha, tipo, km):  # el id final evita que dos se llamen igual
+    return f"{fecha:%Y-%m-%d_%H%M}_{SIGLAS[tipo]}_{km:.1f}km_{i}.fit"
+
+def ruta(i):
+    return "fit/" + (indice.get(i, {}).get("fichero") or f"{i}.fit")
+
+def pendiente_de_renombrar(s):
+    return s.get("fichero") != nombre_fichero(s["id"], s["dt"], indice[s["id"]]["tipo"], s["km"])
+
+def renombrar(s):
+    i = s["id"]
+    nuevo = nombre_fichero(i, s["dt"], indice[i]["tipo"], s["km"])
+    if indice[i].get("fichero") == nuevo:
+        return
+    try:
+        store.mover(ruta(i), f"fit/{nuevo}")
+    except Exception as e:
+        st.error(f"No se ha podido renombrar {ruta(i)}: {e}")
+        st.stop()
+    indice[i]["fichero"] = nuevo
+    guardar_json("index.json", indice)
 
 # ---------- Lectura y métricas ----------
 class NoEsRunning(ValueError):
@@ -218,15 +247,15 @@ def num(x, fmt="{:.0f}"):
 @st.cache_resource(show_spinner=False, max_entries=20)
 def detalle(i, fc_max):
     """Descarga y lee un .FIT completo. Solo para las sesiones que se abren."""
-    data = store.bajar(f"fit/{i}.fit")
+    data = store.bajar(ruta(i))
     if data is None:
-        raise FileNotFoundError(f"No se ha podido descargar fit/{i}.fit")
+        raise FileNotFoundError(f"No se ha podido descargar {ruta(i)}")
     df, vueltas, fecha = parsear(data)
     return {"df": limpiar(df), "vueltas": vueltas, "fecha": fecha}
 
 def firma(e):
     """Cambia cuando hay que recalcular el resumen de una sesión."""
-    partes = [VERSION_RESUMEN, cfg, {k: v for k, v in e.items() if k != "nombre"}]
+    partes = [VERSION_RESUMEN, cfg, {k: v for k, v in e.items() if k not in ("nombre", "fichero")}]
     return hashlib.sha1(json.dumps(partes, sort_keys=True).encode()).hexdigest()[:12]
 
 def calcular(i):
@@ -333,7 +362,7 @@ elif pagina == "Actividades":
 
     # Entradas del índice cuyo .FIT se ha borrado a mano en Supabase
     en_bucket = set(store.listar("fit"))
-    huerfanos = [i for i in indice if f"{i}.fit" not in en_bucket]
+    huerfanos = [i for i in indice if ruta(i)[4:] not in en_bucket]
     if huerfanos:
         st.warning(f"{len(huerfanos)} actividades ya no tienen su fichero en el bucket.")
         if st.button("Quitarlas de la app", type="primary"):
@@ -368,7 +397,7 @@ elif pagina == "Actividades":
         except Exception as e:
             st.error(f"{f.name}: {e}")
             continue
-        pendientes[i] = {"data": data, "Archivo": f.name, "Fecha": f"{fecha:%d/%m/%Y %H:%M}",
+        pendientes[i] = {"data": data, "dt": fecha, "Archivo": f.name, "Fecha": f"{fecha:%d/%m/%Y %H:%M}",
                          "km": round(df.distance.max() / 1000, 2), "Tipo": tipo}
 
     if ignorados:
@@ -387,9 +416,11 @@ elif pagina == "Actividades":
         if st.button(f"Guardar todos ({len(pendientes)})", type="primary"):
             barra = st.progress(0.0)
             for n, (i, p) in enumerate(pendientes.items(), 1):
-                store.guardar(f"fit/{i}.fit", p["data"])
-                indice[i] = {"nombre": Path(p["Archivo"]).stem,
-                             "tipo": editada.loc[i, "Tipo"], "trabajo": None}
+                tipo_i = editada.loc[i, "Tipo"]
+                fichero = nombre_fichero(i, p["dt"], tipo_i, p["km"])
+                store.guardar(f"fit/{fichero}", p["data"])
+                indice[i] = {"nombre": Path(p["Archivo"]).stem, "tipo": tipo_i,
+                             "trabajo": None, "fichero": fichero}
                 guardar_json("index.json", indice)  # si falla a medias, lo anterior queda guardado
                 barra.progress(n / len(pendientes), text=f"{n} de {len(pendientes)}")
             st.session_state.aviso_subida = f"{len(pendientes)} entrenamientos guardados."
@@ -402,26 +433,36 @@ elif pagina == "Actividades":
         nuevos = 0
         for carpeta in ["", "fit"]:
             for n in store.listar(carpeta):
-                if not n.lower().endswith(".fit") or (carpeta == "fit" and n[:-4] in indice):
+                if not n.lower().endswith(".fit") or (carpeta == "fit" and f"fit/{n}" in {ruta(k) for k in indice}):
                     continue
                 data = store.leer(f"{carpeta}/{n}" if carpeta else n)
                 i = hashlib.sha1(data).hexdigest()[:16]
                 if i in indice: continue
                 try:
-                    df, vueltas, _ = leer_fit(data)
+                    df, vueltas, fecha = leer_fit(data)
                 except NoEsRunning:
                     continue
                 except Exception as e:
                     st.error(f"{n}: {e}")
                     continue
-                store.guardar(f"fit/{i}.fit", data)
-                indice[i] = {"nombre": n[:-4], "tipo": bloques_auto(limpiar(df), vueltas)[1], "trabajo": None}
+                tipo_i = bloques_auto(limpiar(df), vueltas)[1]
+                fichero = nombre_fichero(i, fecha, tipo_i, df.distance.max() / 1000)
+                store.guardar(f"fit/{fichero}", data)
+                indice[i] = {"nombre": n[:-4], "tipo": tipo_i, "trabajo": None, "fichero": fichero}
                 nuevos += 1
         guardar_json("index.json", indice)
         st.success(f"{nuevos} ficheros importados. Revisa su tipo.")
 
     filtro = st.multiselect("Filtrar por tipo", TIPOS, TIPOS)
-    lista = {s["id"]: s for s in todas() if s["tipo"] in filtro}
+    actividades = todas()
+    viejos = [s for s in actividades if pendiente_de_renombrar(s)]
+    if viejos and st.button(f"Renombrar {len(viejos)} ficheros del bucket (fecha, tipo y km)"):
+        barra = st.progress(0.0)
+        for n, s in enumerate(viejos, 1):
+            renombrar(s)
+            barra.progress(n / len(viejos), text=f"{n} de {len(viejos)}")
+        st.rerun()
+    lista = {s["id"]: s for s in actividades if s["tipo"] in filtro}
     if lista:
         st.dataframe(pd.DataFrame([{"Fecha": f"{s['dt']:%d/%m/%Y}", "Tipo": s["tipo"], "Nombre": s["nombre"],
                                     "km": round(s["km"], 2), "Ritmo": ritmo(s["m"]["ritmo"])}
@@ -435,27 +476,30 @@ elif pagina == "Actividades":
         if a.button("Guardar cambios", key=f"s{i}"):
             indice[i].update(nombre=nombre, tipo=tipo)
             guardar_json("index.json", indice)
+            renombrar(s)
             st.rerun()
         if b.toggle("Preparar descarga", key=f"p{i}"):
-            data = store.bajar(f"fit/{i}.fit")
+            data = store.bajar(ruta(i))
             if data:
-                b.download_button("Descargar .FIT", data, f"{s['nombre']}.fit", key=f"d{i}")
+                b.download_button("Descargar .FIT", data, nombre_fichero(i, s["dt"], s["tipo"], s["km"]), key=f"d{i}")
         seguro = st.checkbox("Confirmo que quiero borrarlo", key=f"c{i}")
         if st.button("Borrar", key=f"b{i}", disabled=not seguro):
+            fichero = ruta(i)
             del indice[i]
             guardar_json("index.json", indice)
-            store.borrar(f"fit/{i}.fit")
+            store.borrar(fichero)
             st.rerun()
 
     if no_running:
         st.warning(f"Hay {len(no_running)} ficheros guardados que no son de running.")
         seguro = st.checkbox("Confirmo que quiero borrarlos")
         if st.button("Borrarlos de Supabase", disabled=not seguro):
+            ficheros = [ruta(i) for i in no_running]
             for i in no_running:
                 del indice[i]
             guardar_json("index.json", indice)
-            for i in no_running:
-                store.borrar(f"fit/{i}.fit")
+            for fichero in ficheros:
+                store.borrar(fichero)
             st.rerun()
 
 else:
