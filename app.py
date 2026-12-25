@@ -58,12 +58,17 @@ class Local:
         (self.base / ruta).unlink(missing_ok=True)
     def bajar(self, ruta):
         return self.leer(ruta)
+    def borrar_varios(self, rutas):
+        for r in rutas:
+            (self.base / r).unlink(missing_ok=True)
     def mover(self, origen, destino):
         (self.base / origen).rename(self.base / destino)
     def listar(self, carpeta):
         return [p.name for p in (self.base / carpeta).glob("*") if p.is_file()]
 
 class Nube:
+    def borrar_varios(self, rutas):
+        self.b.remove(rutas)
     def mover(self, origen, destino):
         self.b.move(origen, destino)
     def bajar(self, ruta):  # sin listar antes la carpeta: una petición menos
@@ -500,6 +505,37 @@ elif pagina == "Actividades":
             guardar_json("index.json", indice)
             for fichero in ficheros:
                 store.borrar(fichero)
+            st.rerun()
+
+    st.divider()
+    aviso_borrado = st.session_state.pop("aviso_borrado", None)
+    if aviso_borrado:
+        st.success(aviso_borrado)
+    if st.button("Borrar todos los ficheros", icon=":material/delete_forever:"):
+        st.session_state.borrar_todo = True
+    if st.session_state.get("borrar_todo"):
+        rutas = [f"{c}/{n}" if c else n for c in ["", "fit"]
+                 for n in store.listar(c) if n.lower().endswith(".fit")]
+        st.warning(f"Se van a borrar **{len(rutas)} ficheros .FIT** de «{BUCKET if URL else 'datos'}» "
+                   "y todas las actividades de la app (nombres, tipos, bloques y temperaturas). "
+                   "No se puede deshacer. Los ajustes se conservan.")
+        a, b = st.columns(2)
+        if a.button("Sí, borrar todo", type="primary"):
+            for n in range(0, len(rutas), 100):
+                store.borrar_varios(rutas[n:n + 100])
+            quedan = set(store.listar("fit")) | set(store.listar(""))
+            if any(r.rsplit("/", 1)[-1] in quedan for r in rutas):
+                st.error("No se han podido borrar todos los ficheros. Revisa los permisos de borrado en Supabase.")
+                st.stop()
+            guardar_json("index.json", {})
+            guardar_json("resumen.json", {})
+            detalle.clear()
+            st.session_state.borrar_todo = False
+            st.session_state.vuelta_subida += 1
+            st.session_state.aviso_borrado = f"{len(rutas)} ficheros borrados."
+            st.rerun()
+        if b.button("Cancelar"):
+            st.session_state.borrar_todo = False
             st.rerun()
 
 else:
