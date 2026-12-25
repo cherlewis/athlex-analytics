@@ -258,25 +258,55 @@ if pagina == "Ajustes":
 
 elif pagina == "Actividades":
     st.title("Actividades")
-    subidos = st.file_uploader("Subir ficheros .FIT", type=["fit"], accept_multiple_files=True)
+
+    aviso = st.session_state.pop("aviso_subida", None)
+    if aviso:
+        st.success(aviso)
+    vuelta = st.session_state.setdefault("vuelta_subida", 0)
+    subidos = st.file_uploader("Subir ficheros .FIT", type=["fit"],
+                               accept_multiple_files=True, key=f"subida_{vuelta}")
+
+    pendientes, repetidos = {}, []
     for f in subidos or []:
         data = f.getvalue()
         i = hashlib.sha1(data).hexdigest()[:16]
-        if i in indice:
-            st.caption(f"{f.name}: ya está guardado")
+        if i in indice or i in pendientes:  # ya guardado o repetido en esta tanda
+            repetidos.append(f.name)
             continue
         try:
             df, vueltas, fecha = leer_fit(data)
+            tipo = bloques_auto(limpiar(df), vueltas)[1]
         except Exception as e:
             st.error(f"{f.name}: {e}")
             continue
-        sugerido = bloques_auto(limpiar(df), vueltas)[1]
-        tipo = st.selectbox(f"Tipo de {f.name}", TIPOS, TIPOS.index(sugerido), key=f"t{i}")
-        if st.button("Guardar", key=f"g{i}"):
-            store.guardar(f"fit/{i}.fit", data)
-            indice[i] = {"nombre": f.name.removesuffix(".fit"), "tipo": tipo, "trabajo": None}
-            guardar_json("index.json", indice)
+        pendientes[i] = {"data": data, "Archivo": f.name, "Fecha": f"{fecha:%d/%m/%Y %H:%M}",
+                         "km": round(df.distance.max() / 1000, 2), "Tipo": tipo}
+
+    if repetidos:
+        with st.expander(f"{len(repetidos)} ficheros ya guardados o duplicados (se omiten)"):
+            st.markdown("\n".join(f"- {n}" for n in repetidos))
+
+    if pendientes:
+        tabla = pd.DataFrame.from_dict(pendientes, orient="index")[["Archivo", "Fecha", "km", "Tipo"]]
+        firma = hashlib.sha1("".join(pendientes).encode()).hexdigest()[:8]
+        editada = st.data_editor(
+            tabla, hide_index=True, key=f"lote_{firma}", disabled=["Archivo", "Fecha", "km"],
+            column_config={"Tipo": st.column_config.SelectboxColumn(options=TIPOS, required=True)})
+
+        if st.button(f"Guardar todos ({len(pendientes)})", type="primary"):
+            barra = st.progress(0.0)
+            for n, (i, p) in enumerate(pendientes.items(), 1):
+                store.guardar(f"fit/{i}.fit", p["data"])
+                indice[i] = {"nombre": Path(p["Archivo"]).stem,
+                             "tipo": editada.loc[i, "Tipo"], "trabajo": None}
+                guardar_json("index.json", indice)  # si falla a medias, lo anterior queda guardado
+                barra.progress(n / len(pendientes), text=f"{n} de {len(pendientes)}")
+            st.session_state.aviso_subida = f"{len(pendientes)} entrenamientos guardados."
+            st.session_state.vuelta_subida += 1  # vacía el selector de ficheros
             st.rerun()
+    elif subidos:
+        st.info("No hay ficheros nuevos que guardar.")           
+           
 
     if st.button("Importar .FIT subidos directamente al bucket"):
         nuevos = 0
