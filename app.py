@@ -371,7 +371,7 @@ def completa(s):
 
 def etiqueta(s):
     nombre = re.sub(r"[\s_-]*\d{8,}.*$", "", s["nombre"])  # quita los números de COROS
-    partes = [f"{s['dt']:%d/%m/%Y}", s["tipo"], s["estructura"], f"{s['km']:.1f} km", nombre]
+    partes = [f"{s['dt']:%d/%m/%Y %H:%M}", s["tipo"], s["estructura"], f"{s['km']:.1f} km", nombre]
     if nombre == s["tipo"]:
         partes.pop()
     return " · ".join(x for x in partes if x)
@@ -395,6 +395,57 @@ def tarjetas(s):
     c[3].metric("EF corregido", num(m["ef_corr"], "{:.3f}"))
     if pd.notna(m["deriva"]) and m["deriva"] > cfg["limite_deriva"]:
         st.warning("La deriva supera tu límite. Revisa calor, hidratación y ritmo de salida.")
+
+def resumen_sesion(s, anteriores):
+    """Frases sobre una sesión completa (con df), comparada con la anterior igual."""
+    m, frases = s["m"], []
+    if s["tipo"] == "Umbral":
+        if pd.notna(m["fc"]):
+            dif = m["fc"] - cfg["fc_umbral"]
+            zona = ("por encima de" if dif > 3 else
+                    "por debajo de" if dif < -cfg["margen_umbral"] else "en torno a")
+            frases.append(f"Las series fueron a {m['fc']:.0f} ppm de media, {zona} tu FC umbral ({cfg['fc_umbral']}).")
+        series = analisis_series(s["df"], s["vueltas"], s["trabajo_ids"])
+        if len(series) >= 2:
+            caida = (series.ritmo.iloc[-1] - series.ritmo.iloc[0]) * 60
+            if caida > 5:
+                frases.append(f"La última serie fue {caida:.0f} s/km más lenta que la primera: prueba a salir algo más suave.")
+            elif caida < -5:
+                frases.append(f"Fuiste de menos a más: la última serie fue {-caida:.0f} s/km más rápida que la primera.")
+            elif pd.notna(caida):
+                frases.append("Ritmo regular entre la primera y la última serie.")
+    else:
+        total = sum(s["zonas"])
+        if total:
+            fuera = (s["zonas"][1] + s["zonas"][2]) / total * 100
+            if fuera > 20:
+                frases.append(f"Te pasaste del máximo de Z2 ({cfg['z2_max']} ppm) el {fuera:.0f} % del tiempo: baja el ritmo.")
+            else:
+                frases.append(f"Buen control: solo el {fuera:.0f} % del tiempo por encima de Z2.")
+    if pd.notna(m["deriva"]):
+        if m["deriva"] > cfg["limite_deriva"]:
+            frases.append(f"Deriva alta ({m['deriva']:.1f} %): revisa calor, hidratación y ritmo de salida.")
+        else:
+            frases.append(f"Deriva controlada ({m['deriva']:.1f} %).")
+    previa = next((x for x in anteriores if x["dt"] < s["dt"] and x["tipo"] == s["tipo"]
+                   and x["estructura"] == s["estructura"]), None)
+    if previa:
+        ritmo_dif = (m["ritmo_corr"] - previa["m"]["ritmo_corr"]) * 60
+        fc_dif = m["fc"] - previa["m"]["fc"]
+        ef_dif = (m["ef_corr"] / previa["m"]["ef_corr"] - 1) * 100
+        if pd.notna(ritmo_dif) and pd.notna(fc_dif) and pd.notna(ef_dif):
+            ritmo_txt = ("al mismo ritmo" if abs(ritmo_dif) < 2 else
+                         f"{abs(ritmo_dif):.0f} s/km más {'lento' if ritmo_dif > 0 else 'rápido'}")
+            fc_txt = ("con la misma FC" if abs(fc_dif) < 2 else
+                      f"con {abs(fc_dif):.0f} ppm {'más' if fc_dif > 0 else 'menos'}")
+            frases.append(f"Frente al {previa['dt']:%d/%m} (mismo entrenamiento): {ritmo_txt} y {fc_txt} "
+                          f"(EF {ef_dif:+.1f} %, datos corregidos por temperatura).")
+    return frases
+
+def mostrar_resumen(s, anteriores):
+    frases = resumen_sesion(s, anteriores)
+    if frases:
+        st.info("\n".join(f"- {f}" for f in frases))
 
 def grafica(fig):
     fig.update_layout(template="plotly_dark", paper_bgcolor="rgba(0,0,0,0)",
@@ -533,7 +584,7 @@ elif pagina == "Actividades":
         st.rerun()
     lista = {s["id"]: s for s in actividades if s["tipo"] in filtro}
     if lista:
-        st.dataframe(pd.DataFrame([{"Fecha": f"{s['dt']:%d/%m/%Y}", "Tipo": s["tipo"], "Entrenamiento": s["estructura"], "Nombre": s["nombre"],
+        st.dataframe(pd.DataFrame([{"Fecha": f"{s['dt']:%d/%m/%Y %H:%M}", "Tipo": s["tipo"], "Entrenamiento": s["estructura"], "Nombre": s["nombre"],
                                     "km": round(s["km"], 2), "Ritmo": ritmo(s["m"]["ritmo"])}
                                    for s in lista.values()]), hide_index=True, width="stretch")
         i = st.selectbox("Actividad a editar, descargar o borrar", list(lista),
@@ -623,11 +674,13 @@ else:
             col.metric(f"{t} · {g[0]['dt']:%d/%m}", ritmo(g[0]["m"]["ritmo"]) + " /km", delta)
         st.subheader("Última sesión")
         st.caption(etiqueta(ult))
+        mostrar_resumen(completa(ult), ses)
         tarjetas(ult)
 
     elif pagina == "Sesión":
         s = ses[st.selectbox("Sesión", range(len(ses)), format_func=lambda k: etiqueta(ses[k]))]
         s = completa(s)
+        mostrar_resumen(s, ses)
         tarjetas(s)
         with st.expander("Temperatura real (si el reloj marcó de más)"):
             real = st.number_input("°C (vacío = la del reloj)", -20.0, 50.0, s.get("temp"), 0.5, key=f"tmp{s['id']}")
