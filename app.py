@@ -56,10 +56,17 @@ class Local:
         p.write_bytes(data)
     def borrar(self, ruta):
         (self.base / ruta).unlink(missing_ok=True)
+    def bajar(self, ruta):
+        return self.leer(ruta)
     def listar(self, carpeta):
         return [p.name for p in (self.base / carpeta).glob("*") if p.is_file()]
 
 class Nube:
+    def bajar(self, ruta):  # sin listar antes la carpeta: una petición menos
+        try:
+            return self.b.download(ruta)
+        except Exception:
+            return None
     def __init__(self):
         from supabase import create_client
         self.b = create_client(URL, KEY).storage.from_(BUCKET)
@@ -84,7 +91,11 @@ if secreto("APP_PASSWORD") and st.sidebar.text_input("Contraseña", type="passwo
 if bool(URL) != bool(KEY):
     st.error("Falta SUPABASE_URL o SUPABASE_KEY en el .env o en los secretos.")
     st.stop()
-store = Nube() if URL else Local()
+@st.cache_resource
+def abrir_almacen():  # una sola conexión, no una por cada clic
+    return Nube() if URL else Local()
+
+store = abrir_almacen()
 
 def leer_json(ruta):
     b = store.leer(ruta)
@@ -105,9 +116,9 @@ class NoEsRunning(ValueError):
     pass
 
 no_running = set()  # ids ya guardados que no son de running
+VERSION_RESUMEN = 1  # súbelo si cambias cómo se calculan las métricas
 
-@st.cache_data(show_spinner=False)
-def leer_fit(data):
+def parsear(data):
     rec, laps, ses = [], [], {}
     with fitdecode.FitReader(data) as fit:
         for f in fit:
@@ -132,6 +143,8 @@ def leer_fit(data):
                 "km": l.get("total_distance", 0) / 1000} for l in laps if "start_time" in l]
     fecha = ses.get("start_time", inicio)
     return df, vueltas, pd.Timestamp(fecha).tz_convert("Europe/Madrid")
+
+leer_fit = st.cache_data(show_spinner=False, max_entries=120)(parsear)  # solo para subidas
 
 def limpiar(df):
     df = df.copy()
@@ -197,23 +210,65 @@ def ritmo(x):
 def num(x, fmt="{:.0f}"):
     return "–" if pd.isna(x) else fmt.format(x)
 
-def cargar(i):
-    data = store.leer(f"fit/{i}.fit")
-    if data is None: return None
-    try:
-        df, vueltas, fecha = leer_fit(data)
-    except NoEsRunning:
-        no_running.add(i)
-        return None
-    df = limpiar(df)
+@st.cache_resource(show_spinner=False, max_entries=20)
+def detalle(i, fc_max):
+    """Descarga y lee un .FIT completo. Solo para las sesiones que se abren."""
+    data = store.bajar(f"fit/{i}.fit")
+    if data is None:
+        raise FileNotFoundError(f"No se ha podido descargar fit/{i}.fit")
+    df, vueltas, fecha = parsear(data)
+    return {"df": limpiar(df), "vueltas": vueltas, "fecha": fecha}
+
+def firma(e):
+    """Cambia cuando hay que recalcular el resumen de una sesión."""
+    partes = [VERSION_RESUMEN, cfg, {k: v for k, v in e.items() if k != "nombre"}]
+    return hashlib.sha1(json.dumps(partes, sort_keys=True).encode()).hexdigest()[:12]
+
+def calcular(i):
     e = indice[i]
+    try:
+        d = detalle(i, cfg["fc_max_valida"])
+    except NoEsRunning:
+        return {"firma": firma(e), "no_running": True}
+    except Exception as err:
+        st.error(f"{e['nombre']}: {err}")
+        return None
+    df, vueltas = d["df"], d["vueltas"]
     trabajo = e["trabajo"] if e.get("trabajo") is not None else bloques_auto(df, vueltas)[0]
-    return {"id": i, **e, "df": df, "vueltas": vueltas, "data": data, "km": df.distance.max() / 1000,
-            "trabajo_ids": trabajo, "m": metricas(df, vueltas, trabajo, e["tipo"], e.get("temp")), "dt": fecha}
+    m = metricas(df, vueltas, trabajo, e["tipo"], e.get("temp"))
+    return {"firma": firma(e), "fecha": d["fecha"].isoformat(), "km": float(df.distance.max() / 1000),
+            "trabajo_ids": [int(k) for k in trabajo], "m": {k: float(v) for k, v in m.items()}}
 
 def todas():
-    s = [cargar(i) for i in indice]
-    return sorted([x for x in s if x], key=lambda x: x["dt"], reverse=True)
+    try:
+        resumen = leer_json("resumen.json")
+    except Exception:
+        resumen = {}
+    faltan = [i for i in indice if resumen.get(i, {}).get("firma") != firma(indice[i])]
+    if faltan:
+        barra = st.progress(0.0)
+        for n, i in enumerate(faltan, 1):
+            r = calcular(i)
+            if r:
+                resumen[i] = r
+            barra.progress(n / len(faltan), text=f"Preparando entrenamientos: {n} de {len(faltan)} (solo la primera vez)")
+            if n % 10 == 0 or n == len(faltan):
+                guardar_json("resumen.json", resumen)
+        barra.empty()
+    lista = []
+    for i, e in indice.items():
+        r = resumen.get(i)
+        if not r:
+            continue
+        if r.get("no_running"):
+            no_running.add(i)
+            continue
+        lista.append({"id": i, **e, "km": r["km"], "m": r["m"], "trabajo_ids": r["trabajo_ids"],
+                      "dt": pd.Timestamp(r["fecha"]).tz_convert("Europe/Madrid")})
+    return sorted(lista, key=lambda x: x["dt"], reverse=True)
+
+def completa(s):
+    return {**s, **detalle(s["id"], cfg["fc_max_valida"])}
 
 def etiqueta(s):
     return f"{s['dt']:%d/%m/%Y} · {s['tipo']} · {s['nombre']}"
@@ -347,24 +402,31 @@ elif pagina == "Actividades":
         st.success(f"{nuevos} ficheros importados. Revisa su tipo.")
 
     filtro = st.multiselect("Filtrar por tipo", TIPOS, TIPOS)
-    for s in todas():
-        if s["tipo"] not in filtro: continue
-        i = s["id"]
-        with st.expander(f"{etiqueta(s)} · {s['km']:.2f} km"):
-            nombre = st.text_input("Nombre", s["nombre"], key=f"n{i}")
-            tipo = st.selectbox("Tipo", TIPOS, TIPOS.index(s["tipo"]), key=f"e{i}")
-            a, b = st.columns(2)
-            if a.button("Guardar cambios", key=f"s{i}"):
-                indice[i].update(nombre=nombre, tipo=tipo)
-                guardar_json("index.json", indice)
-                st.rerun()
-            b.download_button("Descargar .FIT", s["data"], f"{s['nombre']}.fit", key=f"d{i}")
-            seguro = st.checkbox("Confirmo que quiero borrarlo", key=f"c{i}")
-            if st.button("Borrar", key=f"b{i}", disabled=not seguro):
-                del indice[i]
-                guardar_json("index.json", indice)
-                store.borrar(f"fit/{i}.fit")
-                st.rerun()
+    lista = {s["id"]: s for s in todas() if s["tipo"] in filtro}
+    if lista:
+        st.dataframe(pd.DataFrame([{"Fecha": f"{s['dt']:%d/%m/%Y}", "Tipo": s["tipo"], "Nombre": s["nombre"],
+                                    "km": round(s["km"], 2), "Ritmo": ritmo(s["m"]["ritmo"])}
+                                   for s in lista.values()]), hide_index=True, width="stretch")
+        i = st.selectbox("Actividad a editar, descargar o borrar", list(lista),
+                         format_func=lambda k: f"{etiqueta(lista[k])} · {lista[k]['km']:.2f} km")
+        s = lista[i]
+        nombre = st.text_input("Nombre", s["nombre"], key=f"n{i}")
+        tipo = st.selectbox("Tipo", TIPOS, TIPOS.index(s["tipo"]), key=f"e{i}")
+        a, b = st.columns(2)
+        if a.button("Guardar cambios", key=f"s{i}"):
+            indice[i].update(nombre=nombre, tipo=tipo)
+            guardar_json("index.json", indice)
+            st.rerun()
+        if b.toggle("Preparar descarga", key=f"p{i}"):
+            data = store.bajar(f"fit/{i}.fit")
+            if data:
+                b.download_button("Descargar .FIT", data, f"{s['nombre']}.fit", key=f"d{i}")
+        seguro = st.checkbox("Confirmo que quiero borrarlo", key=f"c{i}")
+        if st.button("Borrar", key=f"b{i}", disabled=not seguro):
+            del indice[i]
+            guardar_json("index.json", indice)
+            store.borrar(f"fit/{i}.fit")
+            st.rerun()
 
     if no_running:
         st.warning(f"Hay {len(no_running)} ficheros guardados que no son de running.")
@@ -402,6 +464,7 @@ else:
 
     elif pagina == "Sesión":
         s = ses[st.selectbox("Sesión", range(len(ses)), format_func=lambda k: etiqueta(ses[k]))]
+        s = completa(s)
         tarjetas(s)
         with st.expander("Temperatura real (si el reloj marcó de más)"):
             real = st.number_input("°C (vacío = la del reloj)", -20.0, 50.0, s.get("temp"), 0.5, key=f"tmp{s['id']}")
@@ -459,7 +522,7 @@ else:
         if len(ids) < 2:
             st.info("Elige al menos 2 sesiones.")
             st.stop()
-        sel = [por_id[k] for k in ids]
+        sel = [completa(por_id[k]) for k in ids]
         corto = {s["id"]: f"{s['dt']:%d/%m/%y} {s['nombre'][:18]} ({s['id'][:4]})" for s in sel}
 
         campos = [("Ritmo (/km)", "ritmo", None), ("FC media", "fc", "{:.0f}"), ("Potencia (W)", "potencia", "{:.0f}"),
