@@ -330,15 +330,16 @@ else:
         v = df.v.where(df.v > 0.5).rolling(15, min_periods=1).mean()
         df["ritmo"] = 1000 / v / 60
         for col, titulo in [("fc", "Frecuencia cardíaca"), ("ritmo", "Ritmo (min/km)"), ("power", "Potencia (W)")]:
-            fig = px.line(df, x="minuto", y=col, title=titulo)
+            fig = px.line(df, x="minuto", y=col, title=titulo, render_mode="svg")
             for k in s["trabajo_ids"]:
                 l = s["vueltas"][k]
                 fig.add_vrect(x0=l["ini"] / 60, x1=(l["ini"] + l["dur"]) / 60, opacity=0.12, fillcolor="#3b82c4", line_width=0)
             if col == "fc":
                 fig.add_hrect(y0=cfg["z2_min"], y1=cfg["z2_max"], opacity=0.12, fillcolor="green", line_width=0)
                 fig.add_hline(y=cfg["fc_umbral"], line_dash="dash")
-            if col == "ritmo":
-                fig.update_yaxes(autorange="reversed")
+            if col == "ritmo" and df.ritmo.notna().any():
+                rapido, lento = df.ritmo.quantile([0.01, 0.98])
+                fig.update_yaxes(range=[lento + 0.3, rapido - 0.3])  # invertido: rápido arriba
             grafica(fig)
 
         st.subheader("Vueltas")
@@ -408,7 +409,7 @@ else:
             desfase = st.slider(f"Desplazar {corto[s['id']]} ({eje.lower()})", -20.0, 20.0, 0.0, 0.25,
                                 key=f"off_{s['id']}_{eje}")
             curvas.append(pd.DataFrame({eje: x + desfase, metrica: y, "Sesión": corto[s["id"]]}))
-        fig = px.line(pd.concat(curvas), x=eje, y=metrica, color="Sesión")
+        fig = px.line(pd.concat(curvas), x=eje, y=metrica, color="Sesión", render_mode="svg")
         fig.update_layout(legend=dict(orientation="h", y=-0.25), hovermode="x unified")
         if metrica.startswith("Ritmo"):
             fig.update_yaxes(autorange="reversed")
