@@ -1,4 +1,4 @@
-import hashlib, json, os
+import hashlib, json, os, re
 from datetime import timedelta
 from pathlib import Path
 import fitdecode
@@ -155,7 +155,7 @@ class NoEsRunning(ValueError):
     pass
 
 no_running = set()  # ids ya guardados que no son de running
-VERSION_RESUMEN = 2  # súbelo si cambias cómo se calculan las métricas
+VERSION_RESUMEN = 3  # súbelo si cambias cómo se calculan las métricas
 
 def parsear(data):
     rec, laps, ses = [], [], {}
@@ -204,6 +204,26 @@ def bloques_auto(df, vueltas):
     mayor = max(v["dur"] for v in vueltas)
     principal = [i for i, v in enumerate(vueltas) if v["dur"] >= mayor / 2]
     return principal, "Z2 tirada larga" if mayor >= cfg["min_larga"] * 60 else "Z2 corto"
+
+def estructura(vueltas, trabajo, tipo):
+    """Describe el entrenamiento por sus bloques: «3×15′», «4×2 km» o «50′»."""
+    bloques = [vueltas[i] for i in trabajo if i < len(vueltas)]
+    if not bloques:
+        return "sin bloques"
+    if tipo != "Umbral":  # rodajes: tiempo total redondeado a 5 min, para que se agrupen
+        return f"{max(5, 5 * round(sum(v['dur'] for v in bloques) / 300))}′"
+    km = [round(v["km"], 1) for v in bloques]
+    if all(k > 0 and abs(k * 2 - round(k * 2)) < 0.05 for k in km):  # series por distancia
+        medidas = [f"{k:g} km" for k in km]
+    else:
+        medidas = [f"{round(v['dur'] / 60)}′" for v in bloques]
+    grupos = []
+    for x in medidas:
+        if grupos and grupos[-1][0] == x:
+            grupos[-1][1] += 1
+        else:
+            grupos.append([x, 1])
+    return " + ".join(f"{n}×{x}" for x, n in grupos)
 
 def ef(x):
     x = x.dropna(subset=["v", "fc"])
@@ -290,7 +310,8 @@ def calcular(i):
     trabajo = e["trabajo"] if e.get("trabajo") is not None else bloques_auto(df, vueltas)[0]
     m = metricas(df, vueltas, trabajo, e["tipo"], e.get("temp"))
     return {"firma": firma(e), "fecha": d["fecha"].isoformat(), "km": float(df.distance.max() / 1000),
-            "trabajo_ids": [int(k) for k in trabajo], "m": {k: float(v) for k, v in m.items()}}
+            "trabajo_ids": [int(k) for k in trabajo],
+            "estructura": estructura(vueltas, trabajo, e["tipo"]), "m": {k: float(v) for k, v in m.items()}}
 
 def todas():
     try:
@@ -317,6 +338,7 @@ def todas():
             no_running.add(i)
             continue
         lista.append({"id": i, **e, "km": r["km"], "m": r["m"], "trabajo_ids": r["trabajo_ids"],
+                      "estructura": r["estructura"],
                       "dt": pd.Timestamp(r["fecha"]).tz_convert("Europe/Madrid")})
     return sorted(lista, key=lambda x: x["dt"], reverse=True)
 
@@ -324,7 +346,11 @@ def completa(s):
     return {**s, **detalle(s["id"], cfg["fc_max_valida"])}
 
 def etiqueta(s):
-    return f"{s['dt']:%d/%m/%Y} · {s['tipo']} · {s['nombre']}"
+    nombre = re.sub(r"[\s_-]*\d{8,}.*$", "", s["nombre"])  # quita los números de COROS
+    partes = [f"{s['dt']:%d/%m/%Y}", s["tipo"], s["estructura"], f"{s['km']:.1f} km", nombre]
+    if nombre == s["tipo"]:
+        partes.pop()
+    return " · ".join(x for x in partes if x)
 
 def tarjetas(s):
     m = s["m"]
@@ -483,7 +509,7 @@ elif pagina == "Actividades":
         st.rerun()
     lista = {s["id"]: s for s in actividades if s["tipo"] in filtro}
     if lista:
-        st.dataframe(pd.DataFrame([{"Fecha": f"{s['dt']:%d/%m/%Y}", "Tipo": s["tipo"], "Nombre": s["nombre"],
+        st.dataframe(pd.DataFrame([{"Fecha": f"{s['dt']:%d/%m/%Y}", "Tipo": s["tipo"], "Entrenamiento": s["estructura"], "Nombre": s["nombre"],
                                     "km": round(s["km"], 2), "Ritmo": ritmo(s["m"]["ritmo"])}
                                    for s in lista.values()]), hide_index=True, width="stretch")
         i = st.selectbox("Actividad a editar, descargar o borrar", list(lista),
@@ -638,14 +664,20 @@ else:
     elif pagina == "Comparar":
         st.title("Comparar entrenamientos")
         filtro = st.radio("Tipo", ["Todos"] + TIPOS, horizontal=True)
-        por_id = {s["id"]: s for s in ses if filtro in ("Todos", s["tipo"])}
+        candidatas = [s for s in ses if filtro in ("Todos", s["tipo"])]
+        grupos = {}
+        for s in candidatas:
+            grupos.setdefault(f"{s['tipo']} · {s['estructura']}", []).append(s)
+        grupo = st.selectbox("Mismo entrenamiento", ["Cualquiera"] + sorted(grupos),
+                             format_func=lambda g: g if g not in grupos else f"{g}  ({len(grupos[g])} sesiones)")
+        por_id = {s["id"]: s for s in grupos.get(grupo, candidatas)}
         ids = st.multiselect("Elige 2 o más sesiones", list(por_id), list(por_id)[:2],
-                             format_func=lambda k: etiqueta(por_id[k]), key=f"cmp_{filtro}")
+                             format_func=lambda k: etiqueta(por_id[k]), key=f"cmp_{filtro}_{grupo}")
         if len(ids) < 2:
             st.info("Elige al menos 2 sesiones.")
             st.stop()
         sel = [completa(por_id[k]) for k in ids]
-        corto = {s["id"]: f"{s['dt']:%d/%m/%y} {s['nombre'][:18]} ({s['id'][:4]})" for s in sel}
+        corto = {s["id"]: f"{s['dt']:%d/%m/%y} {s['estructura']} ({s['id'][:4]})" for s in sel}
 
         campos = [("Ritmo (/km)", "ritmo", None), ("FC media", "fc", "{:.0f}"), ("Potencia (W)", "potencia", "{:.0f}"),
                   ("Eficiencia (EF)", "ef", "{:.3f}"), ("Deriva (%)", "deriva", "{:.1f}"),
