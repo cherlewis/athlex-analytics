@@ -20,14 +20,18 @@ TIPOS = ["Z2 corto", "Z2 tirada larga", "Umbral"]
 # Solo valores iniciales: todos se cambian en la pantalla Ajustes
 DEFECTO = {"fc_umbral": 155, "z2_min": 128, "z2_max": 142, "fc_max_valida": 190,
            "min_bloque": 5, "margen_umbral": 10, "min_larga": 55,
-           "cal_z2": 10, "cal_serie": 2, "limite_deriva": 5.0}
+           "cal_z2": 10, "cal_serie": 2, "limite_deriva": 5.0,
+           "temp_min": 5.0, "temp_max": 15.0, "pct_calor": 0.35, "pct_frio": 0.2}
 ETIQUETAS = {
     "fc_umbral": "FC umbral (ppm)", "z2_min": "Zona 2: mínimo (ppm)", "z2_max": "Zona 2: máximo (ppm)",
     "fc_max_valida": "Descartar FC por encima de (ppm)", "min_bloque": "Duración mínima de un bloque (min)",
     "margen_umbral": "Bloque de umbral: hasta N ppm bajo la FC umbral",
     "min_larga": "Tirada larga: bloque principal desde (min)",
     "cal_z2": "Calentamiento a ignorar en deriva Z2 (min)",
-    "cal_serie": "Inicio de cada serie a ignorar en deriva (min)", "limite_deriva": "Aviso de deriva desde (%)"}
+    "cal_serie": "Inicio de cada serie a ignorar en deriva (min)", "limite_deriva": "Aviso de deriva desde (%)",
+    "temp_min": "Temperatura ideal: mínima (°C)", "temp_max": "Temperatura ideal: máxima (°C)",
+    "pct_calor": "Corrección de ritmo por cada °C de calor (%)",
+    "pct_frio": "Corrección de ritmo por cada °C de frío (%)"}
 
 # ---------- Almacenamiento: Supabase si hay secretos; si no, carpeta local ----------
 def secreto(clave):
@@ -110,7 +114,7 @@ def leer_fit(data):
     df = pd.DataFrame(rec)
     if df.empty or "timestamp" not in df:
         raise ValueError("El fichero no contiene registros de actividad")
-    for c in ["heart_rate", "speed", "enhanced_speed", "distance", "power", "cadence", "position_lat", "position_long"]:
+    for c in ["heart_rate", "speed", "enhanced_speed", "distance", "power", "cadence", "position_lat", "position_long", "temperature"]:
         df[c] = pd.to_numeric(df[c], errors="coerce") if c in df else np.nan
     df["v"] = df["enhanced_speed"].fillna(df["speed"])
     inicio = df["timestamp"].iloc[0]
@@ -151,7 +155,12 @@ def deriva(x):
     m = len(x) // 2
     return (ef(x.iloc[:m]) - ef(x.iloc[m:])) / ef(x.iloc[:m]) * 100
 
-def metricas(df, vueltas, trabajo, tipo):
+def ajuste_temp(t):
+    """% de ritmo que se estima perdido por calor o frío."""
+    if pd.isna(t): return 0.0
+    return max(t - cfg["temp_max"], 0) * cfg["pct_calor"] + max(cfg["temp_min"] - t, 0) * cfg["pct_frio"]
+
+def metricas(df, vueltas, trabajo, tipo, temp_manual=None):
     partes = [tramo(df, vueltas[i]) for i in trabajo if i < len(vueltas)] or [df]
     partes = [p[p.v > 0.5] for p in partes]
     blk = pd.concat(partes)
@@ -163,7 +172,11 @@ def metricas(df, vueltas, trabajo, tipo):
         base = blk[blk.t >= cfg["cal_z2"] * 60] if blk.t.min() < 60 else blk
         der = deriva(base)
     fc = blk.fc.dropna()
-    return {"ritmo": 1000 / blk.v.mean() / 60, "fc": fc.mean(), "potencia": blk.power.mean(),
+    temp = temp_manual if temp_manual is not None else blk.temperature.mean()
+    factor = 1 + ajuste_temp(temp) / 100
+    return {"temp": temp, "ajuste": ajuste_temp(temp),
+            "ritmo_corr": 1000 / blk.v.mean() / 60 / factor, "ef_corr": ef(blk) * factor,
+            "ritmo": 1000 / blk.v.mean() / 60, "fc": fc.mean(), "potencia": blk.power.mean(),
             "cadencia": blk.cadence.mean() * 2, "ef": ef(blk), "deriva": der,
             "en_z2": fc.between(cfg["z2_min"], cfg["z2_max"]).mean() * 100,
             "min": len(blk) / 60}
@@ -184,7 +197,7 @@ def cargar(i):
     e = indice[i]
     trabajo = e["trabajo"] if e.get("trabajo") is not None else bloques_auto(df, vueltas)[0]
     return {"id": i, **e, "df": df, "vueltas": vueltas, "data": data, "km": df.distance.max() / 1000,
-            "trabajo_ids": trabajo, "m": metricas(df, vueltas, trabajo, e["tipo"]), "dt": fecha}
+            "trabajo_ids": trabajo, "m": metricas(df, vueltas, trabajo, e["tipo"], e.get("temp")), "dt": fecha}
 
 def todas():
     s = [cargar(i) for i in indice]
@@ -205,6 +218,11 @@ def tarjetas(s):
     c[1].metric("Deriva", num(m["deriva"], "{:.1f} %"))
     c[2].metric("Tiempo en Z2", num(m["en_z2"], "{:.0f} %"))
     c[3].metric("Cadencia", num(m["cadencia"]))
+    c = st.columns(4)
+    c[0].metric("Temperatura", num(m["temp"], "{:.1f} °C"))
+    c[1].metric("Ajuste por temperatura", num(m["ajuste"], "{:.1f} %"))
+    c[2].metric("Ritmo corregido", ritmo(m["ritmo_corr"]) + " /km")
+    c[3].metric("EF corregido", num(m["ef_corr"], "{:.3f}"))
     if pd.notna(m["deriva"]) and m["deriva"] > cfg["limite_deriva"]:
         st.warning("La deriva supera tu límite. Revisa calor, hidratación y ritmo de salida.")
 
@@ -317,7 +335,7 @@ else:
         for col, t in zip(st.columns(3), TIPOS):
             g = [s for s in ses if s["tipo"] == t]
             if not g: col.metric(t, "–"); continue
-            delta = f"{g[0]['m']['ef'] - g[1]['m']['ef']:+.3f} EF" if len(g) > 1 else None
+            delta = f"{g[0]['m']['ef_corr'] - g[1]['m']['ef_corr']:+.3f} EF corregido" if len(g) > 1 else None
             col.metric(f"{t} · {g[0]['dt']:%d/%m}", ritmo(g[0]["m"]["ritmo"]) + " /km", delta)
         st.subheader("Última sesión")
         st.caption(etiqueta(ult))
@@ -326,17 +344,25 @@ else:
     elif pagina == "Sesión":
         s = ses[st.selectbox("Sesión", range(len(ses)), format_func=lambda k: etiqueta(ses[k]))]
         tarjetas(s)
+        with st.expander("Temperatura real (si el reloj marcó de más)"):
+            real = st.number_input("°C (vacío = la del reloj)", -20.0, 50.0, s.get("temp"), 0.5, key=f"tmp{s['id']}")
+            if st.button("Guardar temperatura"):
+                indice[s["id"]]["temp"] = real
+                guardar_json("index.json", indice)
+                st.rerun()
         df = s["df"].assign(minuto=lambda d: d.t / 60)
         v = df.v.where(df.v > 0.5).rolling(15, min_periods=1).mean()
         df["ritmo"] = 1000 / v / 60
-        for col, titulo in [("fc", "Frecuencia cardíaca"), ("ritmo", "Ritmo (min/km)"), ("power", "Potencia (W)")]:
+        for col, titulo in [("fc", "Frecuencia cardíaca"), ("ritmo", "Ritmo (min/km)"), ("power", "Potencia (W)"), ("temperature", "Temperatura del reloj (°C)")]:
             fig = px.line(df, x="minuto", y=col, title=titulo, render_mode="svg")
             for k in s["trabajo_ids"]:
                 l = s["vueltas"][k]
                 fig.add_vrect(x0=l["ini"] / 60, x1=(l["ini"] + l["dur"]) / 60, opacity=0.12, fillcolor="#3b82c4", line_width=0)
             if col == "fc":
                 fig.add_hrect(y0=cfg["z2_min"], y1=cfg["z2_max"], opacity=0.12, fillcolor="green", line_width=0)
-                fig.add_hline(y=cfg["fc_umbral"], line_dash="dash")
+                es_umbral = s["tipo"] == "Umbral"
+                fig.add_hline(y=cfg["fc_umbral" if es_umbral else "z2_max"], line_dash="dash",
+                              annotation_text="FC umbral" if es_umbral else "Límite Z2")
             if col == "ritmo" and df.ritmo.notna().any():
                 rapido, lento = df.ritmo.quantile([0.01, 0.98])
                 fig.update_yaxes(range=[lento + 0.3, rapido - 0.3])  # invertido: rápido arriba
@@ -380,7 +406,9 @@ else:
         campos = [("Ritmo (/km)", "ritmo", None), ("FC media", "fc", "{:.0f}"), ("Potencia (W)", "potencia", "{:.0f}"),
                   ("Eficiencia (EF)", "ef", "{:.3f}"), ("Deriva (%)", "deriva", "{:.1f}"),
                   ("Tiempo en Z2 (%)", "en_z2", "{:.0f}"), ("Cadencia", "cadencia", "{:.0f}"),
-                  ("Minutos en bloque", "min", "{:.0f}")]
+                  ("Minutos en bloque", "min", "{:.0f}"),
+                  ("Temperatura (°C)", "temp", "{:.1f}"), ("Ajuste temperatura (%)", "ajuste", "{:.1f}"),
+                  ("Ritmo corregido (/km)", "ritmo_corr", None), ("EF corregido", "ef_corr", "{:.3f}")]
         tabla = {"Métrica": [c[0] for c in campos]}
         for s in sel:
             tabla[corto[s["id"]]] = [ritmo(s["m"][k]) if f is None else num(s["m"][k], f) for _, k, f in campos]
@@ -423,7 +451,8 @@ else:
             st.info("No hay sesiones de este tipo.")
         else:
             tabla = pd.DataFrame([{"Fecha": s["dt"].date(), "EF": s["m"]["ef"], "Deriva %": s["m"]["deriva"],
-                                   "Ritmo (min/km)": s["m"]["ritmo"], "FC": s["m"]["fc"]} for s in g])
+                                   "Ritmo (min/km)": s["m"]["ritmo"], "FC": s["m"]["fc"], "Temp °C": s["m"]["temp"],
+                                   "EF corregido": s["m"]["ef_corr"], "Ritmo corregido": s["m"]["ritmo_corr"]} for s in g])
             col = st.selectbox("Métrica", list(tabla.columns[1:]))
             grafica(px.line(tabla, x="Fecha", y=col, markers=True))
             st.dataframe(tabla.round(3), hide_index=True)
