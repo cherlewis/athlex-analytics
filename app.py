@@ -101,6 +101,11 @@ except Exception as e:
     st.stop()
 
 # ---------- Lectura y métricas ----------
+class NoEsRunning(ValueError):
+    pass
+
+no_running = set()  # ids ya guardados que no son de running
+
 @st.cache_data(show_spinner=False)
 def leer_fit(data):
     rec, laps, ses = [], [], {}
@@ -111,6 +116,9 @@ def leer_fit(data):
                 if f.name == "record": rec.append(d)
                 elif f.name == "lap": laps.append(d)
                 else: ses = d
+    deporte = ses.get("sport")
+    if deporte not in (None, "running"):
+        raise NoEsRunning(f"No es running ({deporte})")
     df = pd.DataFrame(rec)
     if df.empty or "timestamp" not in df:
         raise ValueError("El fichero no contiene registros de actividad")
@@ -192,7 +200,11 @@ def num(x, fmt="{:.0f}"):
 def cargar(i):
     data = store.leer(f"fit/{i}.fit")
     if data is None: return None
-    df, vueltas, fecha = leer_fit(data)
+    try:
+        df, vueltas, fecha = leer_fit(data)
+    except NoEsRunning:
+        no_running.add(i)
+        return None
     df = limpiar(df)
     e = indice[i]
     trabajo = e["trabajo"] if e.get("trabajo") is not None else bloques_auto(df, vueltas)[0]
@@ -266,7 +278,7 @@ elif pagina == "Actividades":
     subidos = st.file_uploader("Subir ficheros .FIT", type=["fit"],
                                accept_multiple_files=True, key=f"subida_{vuelta}")
 
-    pendientes, repetidos = {}, []
+    pendientes, repetidos, ignorados = {}, [], []
     for f in subidos or []:
         data = f.getvalue()
         i = hashlib.sha1(data).hexdigest()[:16]
@@ -276,12 +288,17 @@ elif pagina == "Actividades":
         try:
             df, vueltas, fecha = leer_fit(data)
             tipo = bloques_auto(limpiar(df), vueltas)[1]
+        except NoEsRunning:
+            ignorados.append(f.name)
+            continue
         except Exception as e:
             st.error(f"{f.name}: {e}")
             continue
         pendientes[i] = {"data": data, "Archivo": f.name, "Fecha": f"{fecha:%d/%m/%Y %H:%M}",
                          "km": round(df.distance.max() / 1000, 2), "Tipo": tipo}
 
+    if ignorados:
+        st.info(f"{len(ignorados)} ficheros ignorados por no ser de running.")
     if repetidos:
         with st.expander(f"{len(repetidos)} ficheros ya guardados o duplicados (se omiten)"):
             st.markdown("\n".join(f"- {n}" for n in repetidos))
@@ -305,8 +322,7 @@ elif pagina == "Actividades":
             st.session_state.vuelta_subida += 1  # vacía el selector de ficheros
             st.rerun()
     elif subidos:
-        st.info("No hay ficheros nuevos que guardar.")           
-           
+        st.info("No hay ficheros nuevos que guardar.")
 
     if st.button("Importar .FIT subidos directamente al bucket"):
         nuevos = 0
@@ -319,6 +335,8 @@ elif pagina == "Actividades":
                 if i in indice: continue
                 try:
                     df, vueltas, _ = leer_fit(data)
+                except NoEsRunning:
+                    continue
                 except Exception as e:
                     st.error(f"{n}: {e}")
                     continue
@@ -347,6 +365,17 @@ elif pagina == "Actividades":
                 guardar_json("index.json", indice)
                 store.borrar(f"fit/{i}.fit")
                 st.rerun()
+
+    if no_running:
+        st.warning(f"Hay {len(no_running)} ficheros guardados que no son de running.")
+        seguro = st.checkbox("Confirmo que quiero borrarlos")
+        if st.button("Borrarlos de Supabase", disabled=not seguro):
+            for i in no_running:
+                del indice[i]
+            guardar_json("index.json", indice)
+            for i in no_running:
+                store.borrar(f"fit/{i}.fit")
+            st.rerun()
 
 else:
     ses = todas()
