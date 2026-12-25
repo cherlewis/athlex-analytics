@@ -71,7 +71,12 @@ class Nube:
         from supabase import create_client
         self.b = create_client(URL, KEY).storage.from_(BUCKET)
     def listar(self, carpeta):
-        return [o["name"] for o in self.b.list(carpeta, {"limit": 1000})]
+        nombres = []
+        while True:  # Supabase devuelve como mucho 1000 por petición
+            tanda = self.b.list(carpeta, {"limit": 1000, "offset": len(nombres)})
+            nombres += [o["name"] for o in tanda]
+            if len(tanda) < 1000:
+                return nombres
     def leer(self, ruta):
         carpeta, _, nombre = ruta.rpartition("/")
         if nombre not in self.listar(carpeta):
@@ -325,6 +330,20 @@ if pagina == "Ajustes":
 
 elif pagina == "Actividades":
     st.title("Actividades")
+
+    # Entradas del índice cuyo .FIT se ha borrado a mano en Supabase
+    en_bucket = set(store.listar("fit"))
+    huerfanos = [i for i in indice if f"{i}.fit" not in en_bucket]
+    if huerfanos:
+        st.warning(f"{len(huerfanos)} actividades ya no tienen su fichero en el bucket.")
+        if st.button("Quitarlas de la app", type="primary"):
+            for i in huerfanos:
+                del indice[i]
+            guardar_json("index.json", indice)
+            resumen = leer_json("resumen.json")
+            guardar_json("resumen.json", {k: v for k, v in resumen.items() if k in indice})
+            detalle.clear()
+            st.rerun()
 
     aviso = st.session_state.pop("aviso_subida", None)
     if aviso:
