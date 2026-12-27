@@ -16,6 +16,7 @@ st.markdown("""<style>
 [data-testid="stMetric"]{background:#0f1d30;border:1px solid #1f3049;border-radius:14px;padding:14px}
 </style>""", unsafe_allow_html=True)
 
+VERSION_APP = "27/12 · sesión con pestañas"  # visible en el menú
 TIPOS = ["Z2 corto", "Z2 tirada larga", "Umbral"]
 # Solo valores iniciales: todos se cambian en la pantalla Ajustes
 DEFECTO = {"fc_reposo": 50, "fc_max": 180, "fc_umbral": 155, "z2_min": 128, "z2_max": 142, "fc_max_valida": 190,
@@ -157,7 +158,7 @@ class NoEsRunning(ValueError):
 
 gym = []  # sesiones de fuerza, aparte para no mezclarlas con las métricas de carrera
 no_running = set()  # ids ya guardados que no son de running
-VERSION_RESUMEN = 7  # súbelo si cambias cómo se calculan las métricas
+VERSION_RESUMEN = 9  # súbelo si cambias cómo se calculan las métricas
 
 def parsear(data):
     rec, laps, ses = [], [], {}
@@ -183,6 +184,7 @@ def parsear(data):
                 "dur": l.get("total_elapsed_time", 0),
                 "km": l.get("total_distance", 0) / 1000} for l in laps if "start_time" in l]
     fecha = ses.get("start_time", inicio)
+    df.attrs = {k: ses.get(k) for k in ("total_ascent", "total_calories", "total_timer_time", "total_elapsed_time")}
     return df, vueltas, pd.Timestamp(fecha).tz_convert("Europe/Madrid")
 
 leer_fit = st.cache_data(show_spinner=False, max_entries=120)(parsear)  # solo para subidas
@@ -323,14 +325,36 @@ def analisis_series(df, vueltas, trabajo):
                       "potencia": x.power.mean(), "ef": ef(x), "baja": baja})
     return pd.DataFrame(filas)
 
-def totales(df, vueltas):
+def parciales_km(df):
+    """(ritmo, FC) de cada kilómetro, calculados con la distancia registrada."""
+    x = df.dropna(subset=["distance"])
+    anterior, filas = 0.0, []
+    x = x.assign(distance=x.distance - x.distance.iloc[0]) if len(x) else x  # desde el inicio de la fase
+    for _, g in x.groupby((x.distance // 1000).astype(int)):
+        metros = g.distance.iloc[-1] - anterior
+        anterior = g.distance.iloc[-1]
+        if metros >= 50:  # un resto muy corto no da un ritmo fiable
+            filas.append((len(g) / 60 / (metros / 1000), g.fc.mean(), len(g) / 60))  # 1 registro por segundo
+    return filas
+
+def totales(df, vueltas, trabajo, tipo):
     """Datos de la sesión entera para la tarjeta del listado (1 registro por segundo)."""
     r = ((df.fc.dropna() - cfg["fc_reposo"]) / max(cfg["fc_max"] - cfg["fc_reposo"], 1)).clip(0, 1)
     num_o_nada = lambda x: None if pd.isna(x) else float(x)
+    bloques = [vueltas[k] for k in trabajo if k < len(vueltas)]  # sin calentamiento ni vuelta a la calma
+    fases = [tramo(df, v) for v in bloques] or [df]
+    fase = pd.concat(fases)
+    metros = sum(x.distance.max() - x.distance.min() for x in fases if x.distance.notna().any())
+    if tipo == "Umbral":  # una vuelta por serie
+        parciales = [(v["dur"] / 60 / v["km"], tramo(df, v).fc.mean()) for v in bloques if v["km"] >= 0.05]
+    else:
+        parciales = [p for x in fases for p in parciales_km(x)]
     return {"min": len(df) / 60, "fc": num_o_nada(df.fc.mean()), "w": num_o_nada(df.power.mean()),
             "trimp": float((r * 0.64 * np.exp(1.92 * r)).sum() / 60),  # fórmula de Banister
-            "parciales": [v["dur"] / 60 / v["km"] for v in vueltas if v["km"] >= 0.05],
-            "parciales_fc": [num_o_nada(tramo(df, v).fc.mean()) for v in vueltas if v["km"] >= 0.05]}
+            "trab_min": len(fase) / 60, "trab_km": float(metros / 1000),
+            "trab_fc": num_o_nada(fase.fc.mean()), "trab_w": num_o_nada(fase.power.mean()),
+            "parciales": [float(x[0]) for x in parciales],
+            "parciales_fc": [num_o_nada(x[1]) for x in parciales]}
 
 def ritmo(x):
     if pd.isna(x) or not np.isfinite(x): return "–"
@@ -381,7 +405,7 @@ def calcular(i):
     m = metricas(df, vueltas, trabajo, e["tipo"], e.get("temp"))
     return {"firma": firma(e), "fecha": d["fecha"].isoformat(), "km": float(df.distance.max() / 1000),
             "trabajo_ids": [int(k) for k in trabajo],
-            "estructura": estructura(vueltas, trabajo, e["tipo"]), "zonas": zonas(df), "total": totales(df, vueltas), "m": {k: float(v) for k, v in m.items()}}
+            "estructura": estructura(vueltas, trabajo, e["tipo"]), "zonas": zonas(df), "total": totales(df, vueltas, trabajo, e["tipo"]), "m": {k: float(v) for k, v in m.items()}}
 
 def todas():
     try:
@@ -433,10 +457,85 @@ SENSACIONES = ["–", "🔥 Genial", "🙂 Bien", "😐 Normal", "😓 Mal"]
 def lunes(s):
     return s["dt"].date() - timedelta(days=s["dt"].weekday())
 
+def zona_fc(fc):
+    corte = max(cfg["z2_max"], cfg["fc_umbral"] - cfg["margen_umbral"] - 1)
+    if not fc or pd.isna(fc): return "⚪", "Sin FC"
+    if fc < cfg["z2_min"]: return "🔵", "Z1 Recuperación"
+    if fc <= cfg["z2_max"]: return "🟢", "Z2 Suave"
+    return ("🟠", "Z3 Moderado") if fc <= corte else ("🔴", "Umbral o más")
+
+def rejilla(datos):
+    """Tarjetas de 3 en 3: (título, valor, nota)."""
+    for n in range(0, len(datos), 3):
+        for col, (titulo, valor, nota) in zip(st.columns(3), datos[n:n + 3]):
+            col.metric(titulo, valor)
+            if nota:
+                col.caption(nota)
+
+def pestana_sesion(s):
+    df, t, extra = s["df"], s["total"], s["df"].attrs
+    km, minutos = s["km"], (extra.get("total_timer_time") or len(df)) / 60
+    st.subheader("Rendimiento real")
+    cadencia = df.cadence.where(df.v > 0.5).mean() * 2
+    rejilla([
+        ("Distancia", f"{km:.2f} km", None),
+        ("Duración", mmss(minutos), f"Transcurrido: {mmss((extra.get('total_elapsed_time') or minutos * 60) / 60)}"),
+        ("Ritmo medio", ritmo(minutos / km if km else np.nan) + " /km", None),
+        ("FC media", num(df.fc.mean()) + " ppm", f"Máx: {num(df.fc.max())} ppm"),
+        ("Cadencia", num(cadencia) + " spm", None),
+        ("Desnivel", num(extra.get("total_ascent") if extra.get("total_ascent") is not None else np.nan, "+{:.0f} m"), None),
+        ("TRIMP", num(t["trimp"], "{:.1f}"), None),
+        ("Calorías", num(extra.get("total_calories") or np.nan) + " kcal", None)])
+
+    por_km, por_vuelta = st.tabs(["Parciales por km", "Vueltas del reloj"])
+    with por_km:
+        filas, acumulado = [], 0.0
+        for r, fc, dur in parciales_km(df):
+            acumulado += dur / r
+            filas.append({"KM": f"{acumulado:.0f}" if abs(acumulado - round(acumulado)) < 0.05 else f"{acumulado:.2f}",
+                          "Ritmo": ritmo(r) + " /km", "FC": num(fc), "Tiempo": mmss(dur)})
+        st.dataframe(pd.DataFrame(filas), hide_index=True, width="stretch")
+    trabajo = s["trabajo_ids"]
+    estructura_real = []
+    for k, v in enumerate(s["vueltas"]):
+        fase = ("Entrenamiento" if k in trabajo else "Calentamiento" if trabajo and k < min(trabajo)
+                else "Vuelta a la calma" if trabajo and k > max(trabajo) else "Recuperación")
+        x = tramo(df, v)
+        estructura_real.append((fase, v, x.fc.mean(), v["dur"] / 60 / v["km"] if v["km"] >= 0.05 else np.nan))
+    with por_vuelta:
+        st.dataframe(pd.DataFrame([{"Vuelta": k + 1, "Fase": f, "km": round(v["km"], 2), "Ritmo": ritmo(r),
+                                    "FC": num(fc), "Tiempo": mmss(v["dur"] / 60)}
+                                   for k, (f, v, fc, r) in enumerate(estructura_real)]),
+                     hide_index=True, width="stretch")
+
+    st.subheader("Eficiencia en los tramos de trabajo")
+    st.caption("Ritmo frente a FC, cada kilómetro de las fases de entrenamiento. Abajo a la derecha = más eficiente. "
+               "De azul (principio) a rojo (final).")
+    puntos = [p for k in trabajo if k < len(s["vueltas"]) for p in parciales_km(tramo(df, s["vueltas"][k]))]
+    puntos = [p for p in puntos if pd.notna(p[1]) and np.isfinite(p[0])]
+    if puntos:
+        x, y = [p[0] for p in puntos], [p[1] for p in puntos]
+        fig = px.scatter(x=x, y=y, color=list(range(len(puntos))), color_continuous_scale="Turbo",
+                         labels={"x": "Ritmo (más rápido →)", "y": "FC (ppm)"})
+        fig.update_traces(marker_size=14, customdata=[ritmo(v) for v in x],
+                          hovertemplate="%{customdata} /km · %{y:.0f} ppm<extra></extra>")
+        fig.update_layout(coloraxis_showscale=False)
+        fig.update_xaxes(autorange="reversed")
+        eje_ritmo(fig, min(x), max(x))
+        grafica(fig)
+    else:
+        st.info("No hay tramos de trabajo con FC.")
+
+    st.subheader("Estructura realizada")
+    for fase, v, fc, r in estructura_real:
+        with st.container(border=True):
+            st.markdown(f":orange[**{fase}**] &nbsp; {v['km']:.2f} km · {mmss(v['dur'] / 60)}")
+            st.caption(f"Zona: {zona_fc(fc)[1]} · Ritmo: {ritmo(r)} /km · FC: {num(fc)} ppm")
+
 def tarjeta_actividad(s):
     i, t = s["id"], s["total"]
     nombre = re.sub(r"[\s_-]*\d{8,}.*$", "", s["nombre"]) or f"Run {s['km']:.1f} km"
-    fc = t["fc"] or 0
+    fc = t["trab_fc"] or 0
     corte = max(cfg["z2_max"], cfg["fc_umbral"] - cfg["margen_umbral"] - 1)
     punto, zona = (("⚪", "Sin FC") if not fc else ("🔵", "Z1 Recuperación") if fc < cfg["z2_min"] else
                    ("🟢", "Z2 Suave") if fc <= cfg["z2_max"] else
@@ -446,9 +545,10 @@ def tarjeta_actividad(s):
                     f":orange-badge[TRIMP {t['trimp']:.0f}]")
         st.caption(f"{s['dt']:%H:%M} · {s['estructura']} · {num(s['m']['temp'], '{:.0f} °C')}")
         st.markdown(f":green[**Real**] · {zona}")
-        st.markdown(f"{t['min']:.0f} min - {s['km']:.1f} km · "
-                    f"{ritmo(t['min'] / s['km'] if s['km'] else np.nan)} min/km · {num(t['w'] or np.nan)} W · "
-                    f"{num(t['fc'] or np.nan)} bpm · TRIMP {t['trimp']:.0f}")
+        km = t["trab_km"]
+        st.markdown(f"{t['trab_min']:.0f} min - {km:.1f} km · {ritmo(t['trab_min'] / km if km else np.nan)} min/km · "
+                    f"{num(t['trab_w'] or np.nan)} W · {num(t['trab_fc'] or np.nan)} bpm · TRIMP {t['trimp']:.0f}")
+        st.caption("Solo fases de entrenamiento (el TRIMP es de toda la salida)")
         if t["parciales"]:
             st.caption("laps min/km  " + " · ".join(ritmo(x) for x in t["parciales"]))
             st.caption("laps bpm  " + " · ".join(num(np.nan if x is None else x) for x in t["parciales_fc"]))
@@ -608,6 +708,7 @@ pagina = st.session_state.setdefault("pagina", "Inicio")
 for nombre_menu, icono in MENU.items():
     st.sidebar.button(nombre_menu, icon=f":material/{icono}:", on_click=ir, args=(nombre_menu,),
                       type="primary" if nombre_menu == pagina else "tertiary", width="stretch")
+st.sidebar.caption(f"Versión {VERSION_APP}")
 st.sidebar.caption(f"Supabase: {BUCKET}" if URL else "Sin Supabase: carpeta local «datos».")
 
 if pagina == "Ajustes":
@@ -825,77 +926,88 @@ else:
     elif pagina == "Sesión":
         s = ses[st.selectbox("Sesión", range(len(ses)), format_func=lambda k: etiqueta(ses[k]))]
         s = completa(s)
-        mostrar_resumen(s, ses)
-        tarjetas(s)
-        with st.expander("Temperatura real (si el reloj marcó de más)"):
-            real = st.number_input("°C (vacío = la del reloj)", -20.0, 50.0, s.get("temp"), 0.5, key=f"tmp{s['id']}")
-            if st.button("Guardar temperatura"):
-                indice[s["id"]]["temp"] = real
-                guardar_json("index.json", indice)
-                st.rerun()
-        df = s["df"].assign(minuto=lambda d: d.t / 60)
-        v = df.v.where(df.v > 0.5).rolling(15, min_periods=1).mean()
-        df["ritmo"] = 1000 / v / 60
-        for col, titulo in [("fc", "Frecuencia cardíaca"), ("ritmo", "Ritmo (min/km)"), ("power", "Potencia (W)"), ("temperature", "Temperatura del reloj (°C)")]:
-            fig = px.line(df, x="minuto", y=col, title=titulo, render_mode="svg")
-            if col == "ritmo":
-                valores, formato = [ritmo(y) for y in df[col]], "Ritmo %{customdata[1]} /km"
-            else:
-                valores = [num(y) for y in df[col]]
-                formato = {"fc": "FC %{customdata[1]} ppm", "power": "Potencia %{customdata[1]} W",
-                           "temperature": "%{customdata[1]} °C"}[col]
-            fig.update_traces(customdata=list(zip([mmss(x) for x in df.minuto], valores)),
-                              hovertemplate="Tiempo %{customdata[0]}<br>" + formato + "<extra></extra>")
-            for k in s["trabajo_ids"]:
-                l = s["vueltas"][k]
-                fig.add_vrect(x0=l["ini"] / 60, x1=(l["ini"] + l["dur"]) / 60, opacity=0.12, fillcolor="#3b82c4", line_width=0)
-            if col == "fc":
-                fig.add_hrect(y0=cfg["z2_min"], y1=cfg["z2_max"], opacity=0.12, fillcolor="green", line_width=0)
-                es_umbral = s["tipo"] == "Umbral"
-                fig.add_hline(y=cfg["fc_umbral" if es_umbral else "z2_max"], line_dash="dash",
-                              annotation_text="FC umbral" if es_umbral else "Límite Z2")
-            if col == "ritmo" and df.ritmo.notna().any():
-                rapido, lento = df.ritmo.quantile([0.01, 0.98])
-                fig.update_yaxes(range=[lento + 0.3, rapido - 0.3])  # invertido: rápido arriba
-                eje_ritmo(fig, rapido - 0.3, lento + 0.3)
-            grafica(fig)
+        st.header(f":orange[{re.sub(r'[\s_-]*\d{8,}.*$', '', s['nombre']) or s['tipo']}]")
+        st.caption(f"{DIAS[s['dt'].weekday()]} {s['dt']:%d/%m/%Y %H:%M} · {s['total']['min']:.0f} min · "
+                   f"TRIMP {s['total']['trimp']:.1f} · {s['tipo']}")
+        t_sesion, t_analisis, t_informe = st.tabs(["Sesión", "Análisis", "Informe"])
+        with t_sesion:
+            pestana_sesion(s)
+        with t_informe:
+            mostrar_resumen(s, ses)
+            if s.get("rpe") or s.get("sensacion"):
+                st.markdown(f"**RPE {s.get('rpe') or '–'}/10** · {s.get('sensacion') or ''}")
+            st.write(s.get("notas") or "Sin comentarios. Puedes añadirlos en Actividades → Editar.")
+        with t_analisis:
+            tarjetas(s)
+            with st.expander("Temperatura real (si el reloj marcó de más)"):
+                real = st.number_input("°C (vacío = la del reloj)", -20.0, 50.0, s.get("temp"), 0.5, key=f"tmp{s['id']}")
+                if st.button("Guardar temperatura"):
+                    indice[s["id"]]["temp"] = real
+                    guardar_json("index.json", indice)
+                    st.rerun()
+            df = s["df"].assign(minuto=lambda d: d.t / 60)
+            v = df.v.where(df.v > 0.5).rolling(15, min_periods=1).mean()
+            df["ritmo"] = 1000 / v / 60
+            for col, titulo in [("fc", "Frecuencia cardíaca"), ("ritmo", "Ritmo (min/km)"), ("power", "Potencia (W)"), ("temperature", "Temperatura del reloj (°C)")]:
+                fig = px.line(df, x="minuto", y=col, title=titulo, render_mode="svg")
+                if col == "ritmo":
+                    valores, formato = [ritmo(y) for y in df[col]], "Ritmo %{customdata[1]} /km"
+                else:
+                    valores = [num(y) for y in df[col]]
+                    formato = {"fc": "FC %{customdata[1]} ppm", "power": "Potencia %{customdata[1]} W",
+                               "temperature": "%{customdata[1]} °C"}[col]
+                fig.update_traces(customdata=list(zip([mmss(x) for x in df.minuto], valores)),
+                                  hovertemplate="Tiempo %{customdata[0]}<br>" + formato + "<extra></extra>")
+                for k in s["trabajo_ids"]:
+                    l = s["vueltas"][k]
+                    fig.add_vrect(x0=l["ini"] / 60, x1=(l["ini"] + l["dur"]) / 60, opacity=0.12, fillcolor="#3b82c4", line_width=0)
+                if col == "fc":
+                    fig.add_hrect(y0=cfg["z2_min"], y1=cfg["z2_max"], opacity=0.12, fillcolor="green", line_width=0)
+                    es_umbral = s["tipo"] == "Umbral"
+                    fig.add_hline(y=cfg["fc_umbral" if es_umbral else "z2_max"], line_dash="dash",
+                                  annotation_text="FC umbral" if es_umbral else "Límite Z2")
+                if col == "ritmo" and df.ritmo.notna().any():
+                    rapido, lento = df.ritmo.quantile([0.01, 0.98])
+                    fig.update_yaxes(range=[lento + 0.3, rapido - 0.3])  # invertido: rápido arriba
+                    eje_ritmo(fig, rapido - 0.3, lento + 0.3)
+                grafica(fig)
 
-        series = analisis_series(s["df"], s["vueltas"], s["trabajo_ids"])
-        if len(series) >= 2:
-            st.subheader("Análisis de series")
-            a, b = st.columns(2)
-            caida = (series.ritmo.iloc[-1] - series.ritmo.iloc[0]) * 60
-            a.metric("Última serie frente a la primera", num(caida, "{:+.0f} s/km"),
-                     help="Positivo: la última fue más lenta")
-            b.metric("Cambio de FC media", num(series.fc.iloc[-1] - series.fc.iloc[0], "{:+.0f} ppm"))
-            st.dataframe(pd.DataFrame({
-                "Serie": range(1, len(series) + 1), "Ritmo": series.ritmo.map(ritmo),
-                "FC media": series.fc.map(num), "FC máx": series.fc_max.map(num),
-                "W": series.potencia.map(num), "EF": series.ef.map(lambda x: num(x, "{:.3f}")),
-                "Bajada FC en 1 min": series.baja.map(num)}), hide_index=True, width="stretch")
+            series = analisis_series(s["df"], s["vueltas"], s["trabajo_ids"])
+            if len(series) >= 2:
+                st.subheader("Análisis de series")
+                a, b = st.columns(2)
+                caida = (series.ritmo.iloc[-1] - series.ritmo.iloc[0]) * 60
+                a.metric("Última serie frente a la primera", num(caida, "{:+.0f} s/km"),
+                         help="Positivo: la última fue más lenta")
+                b.metric("Cambio de FC media", num(series.fc.iloc[-1] - series.fc.iloc[0], "{:+.0f} ppm"))
+                st.dataframe(pd.DataFrame({
+                    "Serie": range(1, len(series) + 1), "Ritmo": series.ritmo.map(ritmo),
+                    "FC media": series.fc.map(num), "FC máx": series.fc_max.map(num),
+                    "W": series.potencia.map(num), "EF": series.ef.map(lambda x: num(x, "{:.3f}")),
+                    "Bajada FC en 1 min": series.baja.map(num)}), hide_index=True, width="stretch")
 
-        st.subheader("Vueltas")
-        filas = []
-        for k, l in enumerate(s["vueltas"]):
-            x = tramo(s["df"], l)
-            filas.append({"Trabajo": k in s["trabajo_ids"], "Vuelta": k + 1, "Min": round(l["dur"] / 60, 2),
-                          "km": round(l["km"], 2), "Ritmo": ritmo(l["dur"] / 60 / l["km"]) if l["km"] else "–",
-                          "FC": num(x.fc.mean()), "W": num(x.power.mean())})
-        if filas:
-            t = st.data_editor(pd.DataFrame(filas), hide_index=True, key=f"v{s['id']}",
-                               disabled=["Vuelta", "Min", "km", "Ritmo", "FC", "W"])
-            a, b = st.columns(2)
-            if a.button("Guardar bloques de trabajo"):
-                indice[s["id"]]["trabajo"] = [int(k) for k in t.index[t.Trabajo]]
-                guardar_json("index.json", indice)
-                st.rerun()
-            if b.button("Volver a detección automática"):
-                indice[s["id"]]["trabajo"] = None
-                guardar_json("index.json", indice)
-                st.rerun()
-        gps = s["df"].dropna(subset=["position_lat", "position_long"])
-        if len(gps) and st.toggle("Mostrar mapa"):
-            st.map(pd.DataFrame({"lat": gps.position_lat * 180 / 2**31, "lon": gps.position_long * 180 / 2**31}), size=3)
+            st.subheader("Vueltas")
+            filas = []
+            for k, l in enumerate(s["vueltas"]):
+                x = tramo(s["df"], l)
+                filas.append({"Trabajo": k in s["trabajo_ids"], "Vuelta": k + 1, "Min": round(l["dur"] / 60, 2),
+                              "km": round(l["km"], 2), "Ritmo": ritmo(l["dur"] / 60 / l["km"]) if l["km"] else "–",
+                              "FC": num(x.fc.mean()), "W": num(x.power.mean())})
+            if filas:
+                t = st.data_editor(pd.DataFrame(filas), hide_index=True, key=f"v{s['id']}",
+                                   disabled=["Vuelta", "Min", "km", "Ritmo", "FC", "W"])
+                a, b = st.columns(2)
+                if a.button("Guardar bloques de trabajo"):
+                    indice[s["id"]]["trabajo"] = [int(k) for k in t.index[t.Trabajo]]
+                    guardar_json("index.json", indice)
+                    st.rerun()
+                if b.button("Volver a detección automática"):
+                    indice[s["id"]]["trabajo"] = None
+                    guardar_json("index.json", indice)
+                    st.rerun()
+            gps = s["df"].dropna(subset=["position_lat", "position_long"])
+            if len(gps) and st.toggle("Mostrar mapa"):
+                st.map(pd.DataFrame({"lat": gps.position_lat * 180 / 2**31, "lon": gps.position_long * 180 / 2**31}), size=3)
 
     elif pagina == "Semanas":
         st.title("Carga semanal")
