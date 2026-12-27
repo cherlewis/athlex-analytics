@@ -18,11 +18,12 @@ st.markdown("""<style>
 
 TIPOS = ["Z2 corto", "Z2 tirada larga", "Umbral"]
 # Solo valores iniciales: todos se cambian en la pantalla Ajustes
-DEFECTO = {"fc_umbral": 155, "z2_min": 128, "z2_max": 142, "fc_max_valida": 190,
+DEFECTO = {"fc_reposo": 50, "fc_max": 180, "fc_umbral": 155, "z2_min": 128, "z2_max": 142, "fc_max_valida": 190,
            "min_bloque": 5, "margen_umbral": 10, "min_larga": 55,
            "cal_z2": 10, "cal_serie": 2, "limite_deriva": 5.0,
            "temp_min": 5.0, "temp_max": 15.0, "pct_calor": 0.35, "pct_frio": 0.2}
 ETIQUETAS = {
+    "fc_reposo": "FC en reposo (ppm, para TRIMP)", "fc_max": "FC máxima (ppm, para TRIMP)",
     "fc_umbral": "FC umbral (ppm)", "z2_min": "Zona 2: mínimo (ppm)", "z2_max": "Zona 2: máximo (ppm)",
     "fc_max_valida": "Descartar FC por encima de (ppm)", "min_bloque": "Duración mínima de un bloque (min)",
     "margen_umbral": "Bloque de umbral: hasta N ppm bajo la FC umbral",
@@ -126,7 +127,7 @@ except Exception as e:
     st.stop()
 
 # ---------- Nombres de fichero en el bucket ----------
-SIGLAS = {"Z2 corto": "Z2-corto", "Z2 tirada larga": "Z2-larga", "Umbral": "Umbral"}
+SIGLAS = {"Fuerza": "Fuerza", "Z2 corto": "Z2-corto", "Z2 tirada larga": "Z2-larga", "Umbral": "Umbral"}
 
 def nombre_fichero(i, fecha, tipo, km):  # el id final evita que dos se llamen igual
     return f"{fecha:%Y-%m-%d_%H%M}_{SIGLAS[tipo]}_{km:.1f}km_{i}.fit"
@@ -154,8 +155,9 @@ def renombrar(s):
 class NoEsRunning(ValueError):
     pass
 
+gym = []  # sesiones de fuerza, aparte para no mezclarlas con las métricas de carrera
 no_running = set()  # ids ya guardados que no son de running
-VERSION_RESUMEN = 4  # súbelo si cambias cómo se calculan las métricas
+VERSION_RESUMEN = 6  # súbelo si cambias cómo se calculan las métricas
 
 def parsear(data):
     rec, laps, ses = [], [], {}
@@ -184,6 +186,40 @@ def parsear(data):
     return df, vueltas, pd.Timestamp(fecha).tz_convert("Europe/Madrid")
 
 leer_fit = st.cache_data(show_spinner=False, max_entries=120)(parsear)  # solo para subidas
+
+EJERCICIOS = {"crunch": "Abdominales", "squat": "Sentadilla", "lunge": "Zancada", "deadlift": "Peso muerto",
+              "bench_press": "Press banca", "shoulder_press": "Press hombro", "row": "Remo", "curl": "Curl",
+              "calf_raise": "Gemelos", "hip_raise": "Elevación de cadera", "plank": "Plancha", "core": "Core",
+              "pull_up": "Dominadas", "push_up": "Flexiones", "leg_curl": "Curl femoral", "leg_raise": "Elevación de piernas",
+              "hip_stability": "Estabilidad de cadera", "triceps_extension": "Tríceps", "flye": "Aperturas",
+              "lateral_raise": "Elevación lateral", "total_body": "Cuerpo completo"}
+
+def leer_fuerza(data):
+    """Resumen de un .FIT de fuerza, o None si es otro deporte."""
+    ses, series, fcs = {}, [], []
+    with fitdecode.FitReader(data) as fit:
+        for f in fit:
+            if isinstance(f, fitdecode.FitDataMessage) and f.name in ("session", "set", "record"):
+                d = {x.name: x.value for x in f.fields if x.value is not None}
+                if f.name == "session": ses = d
+                elif f.name == "set": series.append(d)
+                elif d.get("heart_rate"): fcs.append(d["heart_rate"])
+    if ses.get("sub_sport") != "strength_training" or "start_time" not in ses:
+        return None
+    ejercicios = {}
+    for x in series:
+        if x.get("set_type") != "active":
+            continue
+        cat = x.get("category")
+        cat = next((c for c in cat if c is not None), None) if isinstance(cat, (tuple, list)) else cat
+        nombre = EJERCICIOS.get(cat, str(cat).replace("_", " ").capitalize() if isinstance(cat, str) else "Otro ejercicio")
+        ejercicios.setdefault(nombre, []).append([x.get("repetitions"), x.get("weight")])
+    fc = np.array(fcs, dtype=float)
+    r = np.clip((fc - cfg["fc_reposo"]) / max(cfg["fc_max"] - cfg["fc_reposo"], 1), 0, 1)
+    return {"fecha": pd.Timestamp(ses["start_time"]).tz_convert("Europe/Madrid").isoformat(),
+            "min": ses.get("total_timer_time", len(fc)) / 60, "fc": float(fc.mean()) if len(fc) else None,
+            "trimp": float((r * 0.64 * np.exp(1.92 * r)).sum() / 60),
+            "kcal": ses.get("total_calories"), "ejercicios": ejercicios}
 
 def limpiar(df):
     df = df.copy()
@@ -287,6 +323,14 @@ def analisis_series(df, vueltas, trabajo):
                       "potencia": x.power.mean(), "ef": ef(x), "baja": baja})
     return pd.DataFrame(filas)
 
+def totales(df, vueltas):
+    """Datos de la sesión entera para la tarjeta del listado (1 registro por segundo)."""
+    r = ((df.fc.dropna() - cfg["fc_reposo"]) / max(cfg["fc_max"] - cfg["fc_reposo"], 1)).clip(0, 1)
+    num_o_nada = lambda x: None if pd.isna(x) else float(x)
+    return {"min": len(df) / 60, "fc": num_o_nada(df.fc.mean()), "w": num_o_nada(df.power.mean()),
+            "trimp": float((r * 0.64 * np.exp(1.92 * r)).sum() / 60),  # fórmula de Banister
+            "parciales": [v["dur"] / 60 / v["km"] for v in vueltas if v["km"] >= 0.05]}
+
 def ritmo(x):
     if pd.isna(x) or not np.isfinite(x): return "–"
     s = round(x * 60)
@@ -318,7 +362,7 @@ def detalle(i, fc_max):
 
 def firma(e):
     """Cambia cuando hay que recalcular el resumen de una sesión."""
-    partes = [VERSION_RESUMEN, cfg, {k: v for k, v in e.items() if k not in ("nombre", "fichero")}]
+    partes = [VERSION_RESUMEN, cfg, {k: v for k, v in e.items() if k not in ("nombre", "fichero", "rpe", "sensacion", "notas")}]
     return hashlib.sha1(json.dumps(partes, sort_keys=True).encode()).hexdigest()[:12]
 
 def calcular(i):
@@ -326,7 +370,8 @@ def calcular(i):
     try:
         d = detalle(i, cfg["fc_max_valida"])
     except NoEsRunning:
-        return {"firma": firma(e), "no_running": True}
+        f = leer_fuerza(store.bajar(ruta(i)))
+        return {"firma": firma(e), "fuerza": f} if f else {"firma": firma(e), "no_running": True}
     except Exception as err:
         st.error(f"{e['nombre']}: {err}")
         return None
@@ -335,7 +380,7 @@ def calcular(i):
     m = metricas(df, vueltas, trabajo, e["tipo"], e.get("temp"))
     return {"firma": firma(e), "fecha": d["fecha"].isoformat(), "km": float(df.distance.max() / 1000),
             "trabajo_ids": [int(k) for k in trabajo],
-            "estructura": estructura(vueltas, trabajo, e["tipo"]), "zonas": zonas(df), "m": {k: float(v) for k, v in m.items()}}
+            "estructura": estructura(vueltas, trabajo, e["tipo"]), "zonas": zonas(df), "total": totales(df, vueltas), "m": {k: float(v) for k, v in m.items()}}
 
 def todas():
     try:
@@ -361,8 +406,13 @@ def todas():
         if r.get("no_running"):
             no_running.add(i)
             continue
+        if r.get("fuerza"):
+            f = r["fuerza"]
+            gym.append({"id": i, **e, "tipo": "Fuerza", "km": 0, "total": f,
+                        "dt": pd.Timestamp(f["fecha"]).tz_convert("Europe/Madrid")})
+            continue
         lista.append({"id": i, **e, "km": r["km"], "m": r["m"], "trabajo_ids": r["trabajo_ids"],
-                      "estructura": r["estructura"], "zonas": r["zonas"],
+                      "estructura": r["estructura"], "zonas": r["zonas"], "total": r["total"],
                       "dt": pd.Timestamp(r["fecha"]).tz_convert("Europe/Madrid")})
     return sorted(lista, key=lambda x: x["dt"], reverse=True)
 
@@ -375,6 +425,99 @@ def etiqueta(s):
     if nombre == s["tipo"]:
         partes.pop()
     return " · ".join(x for x in partes if x)
+
+DIAS = ["lun", "mar", "mié", "jue", "vie", "sáb", "dom"]
+SENSACIONES = ["–", "🔥 Genial", "🙂 Bien", "😐 Normal", "😓 Mal"]
+
+def lunes(s):
+    return s["dt"].date() - timedelta(days=s["dt"].weekday())
+
+def tarjeta_actividad(s):
+    i, t = s["id"], s["total"]
+    nombre = re.sub(r"[\s_-]*\d{8,}.*$", "", s["nombre"]) or f"Run {s['km']:.1f} km"
+    fc = t["fc"] or 0
+    corte = max(cfg["z2_max"], cfg["fc_umbral"] - cfg["margen_umbral"] - 1)
+    punto, zona = (("⚪", "Sin FC") if not fc else ("🔵", "Z1 Recuperación") if fc < cfg["z2_min"] else
+                   ("🟢", "Z2 Suave") if fc <= cfg["z2_max"] else
+                   ("🟠", "Z3 Moderado") if fc <= corte else ("🔴", "Umbral o más"))
+    with st.container(border=True):
+        st.markdown(f"{punto} **{nombre} · {s['tipo']}** &nbsp; {t['min']:.0f} min &nbsp; "
+                    f":orange-badge[TRIMP {t['trimp']:.0f}]")
+        st.caption(f"{s['dt']:%H:%M} · {s['estructura']} · {num(s['m']['temp'], '{:.0f} °C')}")
+        st.markdown(f":green[**Real**] · {zona}")
+        st.markdown(f"{mmss(t['min'])} · {s['km']:.1f} km · {ritmo(t['min'] / s['km'] if s['km'] else np.nan)}/km · "
+                    f"{num(t['w'] or np.nan)} W · {num(t['fc'] or np.nan)} ppm")
+        p = t["parciales"]
+        if p:
+            st.caption("Vueltas " + " · ".join(ritmo(x) for x in p[:8]) + (f" · +{len(p) - 8}" if len(p) > 8 else ""))
+        if s.get("rpe") or s.get("sensacion"):
+            st.markdown(f"**RPE {s.get('rpe') or '–'}/10** · {s.get('sensacion') or ''}")
+        if s.get("notas"):
+            st.caption(s["notas"])
+        with st.expander("Editar", icon=":material/edit:"):
+            nuevo = st.text_input("Nombre", s["nombre"], key=f"n{i}")
+            tipo = st.selectbox("Tipo", TIPOS, TIPOS.index(s["tipo"]), key=f"e{i}")
+            rpe = st.selectbox("Esfuerzo percibido (RPE 1-10)", [None] + list(range(1, 11)),
+                               s.get("rpe") or 0, format_func=lambda x: str(x or "–"), key=f"r{i}")
+            sen = st.selectbox("Sensaciones", SENSACIONES,
+                               SENSACIONES.index(s.get("sensacion") or "–"), key=f"q{i}")
+            notas = st.text_area("Comentarios", s.get("notas", ""), key=f"o{i}")
+            if st.button("Guardar cambios", key=f"s{i}", type="primary"):
+                indice[i].update(nombre=nuevo, tipo=tipo, rpe=rpe, notas=notas,
+                                 sensacion=None if sen == "–" else sen)
+                guardar_json("index.json", indice)
+                renombrar(s)
+                st.rerun()
+            if st.toggle("Preparar descarga", key=f"p{i}"):
+                data = store.bajar(ruta(i))
+                if data:
+                    st.download_button("Descargar .FIT", data,
+                                       nombre_fichero(i, s["dt"], s["tipo"], s["km"]), key=f"d{i}")
+            seguro = st.checkbox("Confirmo que quiero borrarlo", key=f"c{i}")
+            if st.button("Borrar", key=f"b{i}", disabled=not seguro, icon=":material/delete:"):
+                fichero = ruta(i)
+                del indice[i]
+                guardar_json("index.json", indice)
+                store.borrar(fichero)
+                st.rerun()
+
+def tarjeta_fuerza(s):
+    i, t = s["id"], s["total"]
+    nombre = re.sub(r"[\s_-]*\d{8,}.*$", "", s["nombre"]) or "Fuerza"
+    series = sum(len(v) for v in t["ejercicios"].values())
+    kilos = sum((r or 0) * (w or 0) for v in t["ejercicios"].values() for r, w in v)
+    with st.container(border=True):
+        st.markdown(f"🟣 **{nombre}** &nbsp; {t['min']:.0f} min &nbsp; :orange-badge[TRIMP {t['trimp']:.0f}]")
+        st.caption(f"{s['dt']:%H:%M} · fuerza · {len(t['ejercicios'])} ejercicios · {series} series")
+        st.markdown(f":green[**Real**] · {mmss(t['min'])} · {num(t['fc'] or np.nan)} ppm · "
+                    f"{num(t['kcal'] or np.nan)} kcal · {kilos:.0f} kg movidos")
+        for ejercicio, v in t["ejercicios"].items():
+            reps = "/".join(str(r or "–") for r, _ in v)
+            pesos = sorted({w for _, w in v if w})
+            peso = f" · {'–'.join(f'{w:g}' for w in pesos)} kg" if pesos else ""
+            st.caption(f"{ejercicio}: {len(v)} series · {reps} reps{peso}")
+        if s.get("rpe") or s.get("sensacion"):
+            st.markdown(f"**RPE {s.get('rpe') or '–'}/10** · {s.get('sensacion') or ''}")
+        if s.get("notas"):
+            st.caption(s["notas"])
+        with st.expander("Editar", icon=":material/edit:"):
+            nuevo = st.text_input("Nombre", s["nombre"], key=f"n{i}")
+            rpe = st.selectbox("Esfuerzo percibido (RPE 1-10)", [None] + list(range(1, 11)),
+                               s.get("rpe") or 0, format_func=lambda x: str(x or "–"), key=f"r{i}")
+            sen = st.selectbox("Sensaciones", SENSACIONES,
+                               SENSACIONES.index(s.get("sensacion") or "–"), key=f"q{i}")
+            notas = st.text_area("Comentarios", s.get("notas", ""), key=f"o{i}")
+            if st.button("Guardar cambios", key=f"s{i}", type="primary"):
+                indice[i].update(nombre=nuevo, rpe=rpe, notas=notas, sensacion=None if sen == "–" else sen)
+                guardar_json("index.json", indice)
+                st.rerun()
+            seguro = st.checkbox("Confirmo que quiero borrarlo", key=f"c{i}")
+            if st.button("Borrar", key=f"b{i}", disabled=not seguro, icon=":material/delete:"):
+                fichero = ruta(i)
+                del indice[i]
+                guardar_json("index.json", indice)
+                store.borrar(fichero)
+                st.rerun()
 
 def tarjetas(s):
     m = s["m"]
@@ -512,7 +655,12 @@ elif pagina == "Actividades":
             df, vueltas, fecha = leer_fit(data)
             tipo = bloques_auto(limpiar(df), vueltas)[1]
         except NoEsRunning:
-            ignorados.append(f.name)
+            fuerza = leer_fuerza(data)
+            if fuerza:
+                pendientes[i] = {"data": data, "dt": pd.Timestamp(fuerza["fecha"]), "Archivo": f.name,
+                                 "Fecha": f"{pd.Timestamp(fuerza['fecha']):%d/%m/%Y %H:%M}", "km": 0.0, "Tipo": "Fuerza"}
+            else:
+                ignorados.append(f.name)
             continue
         except Exception as e:
             st.error(f"{f.name}: {e}")
@@ -521,7 +669,7 @@ elif pagina == "Actividades":
                          "km": round(df.distance.max() / 1000, 2), "Tipo": tipo}
 
     if ignorados:
-        st.info(f"{len(ignorados)} ficheros ignorados por no ser de running.")
+        st.info(f"{len(ignorados)} ficheros ignorados por ser de otro deporte.")
     if repetidos:
         with st.expander(f"{len(repetidos)} ficheros ya guardados o duplicados (se omiten)"):
             st.markdown("\n".join(f"- {n}" for n in repetidos))
@@ -531,12 +679,14 @@ elif pagina == "Actividades":
         firma = hashlib.sha1("".join(pendientes).encode()).hexdigest()[:8]
         editada = st.data_editor(
             tabla, hide_index=True, key=f"lote_{firma}", disabled=["Archivo", "Fecha", "km"],
-            column_config={"Tipo": st.column_config.SelectboxColumn(options=TIPOS, required=True)})
+            column_config={"Tipo": st.column_config.SelectboxColumn(options=TIPOS + ["Fuerza"], required=True)})
 
         if st.button(f"Guardar todos ({len(pendientes)})", type="primary"):
             barra = st.progress(0.0)
             for n, (i, p) in enumerate(pendientes.items(), 1):
-                tipo_i = editada.loc[i, "Tipo"]
+                tipo_i = "Fuerza" if p["Tipo"] == "Fuerza" else editada.loc[i, "Tipo"]
+                if tipo_i == "Fuerza":
+                    tipo_i = p["Tipo"]
                 fichero = nombre_fichero(i, p["dt"], tipo_i, p["km"])
                 store.guardar(f"fit/{fichero}", p["data"])
                 indice[i] = {"nombre": Path(p["Archivo"]).stem, "tipo": tipo_i,
@@ -561,6 +711,12 @@ elif pagina == "Actividades":
                 try:
                     df, vueltas, fecha = leer_fit(data)
                 except NoEsRunning:
+                    fuerza = leer_fuerza(data)
+                    if fuerza:
+                        fichero = nombre_fichero(i, pd.Timestamp(fuerza["fecha"]), "Fuerza", 0)
+                        store.guardar(f"fit/{fichero}", data)
+                        indice[i] = {"nombre": n[:-4], "tipo": "Fuerza", "trabajo": None, "fichero": fichero}
+                        nuevos += 1
                     continue
                 except Exception as e:
                     st.error(f"{n}: {e}")
@@ -573,7 +729,7 @@ elif pagina == "Actividades":
         guardar_json("index.json", indice)
         st.success(f"{nuevos} ficheros importados. Revisa su tipo.")
 
-    filtro = st.multiselect("Filtrar por tipo", TIPOS, TIPOS)
+    filtro = st.multiselect("Filtrar por tipo", TIPOS + ["Fuerza"], TIPOS + ["Fuerza"])
     actividades = todas()
     viejos = [s for s in actividades if pendiente_de_renombrar(s)]
     if viejos and st.button(f"Renombrar {len(viejos)} ficheros del bucket (fecha, tipo y km)"):
@@ -582,36 +738,23 @@ elif pagina == "Actividades":
             renombrar(s)
             barra.progress(n / len(viejos), text=f"{n} de {len(viejos)}")
         st.rerun()
-    lista = {s["id"]: s for s in actividades if s["tipo"] in filtro}
+    lista = [s for s in actividades + gym if s["tipo"] in filtro]
     if lista:
-        st.dataframe(pd.DataFrame([{"Fecha": f"{s['dt']:%d/%m/%Y %H:%M}", "Tipo": s["tipo"], "Entrenamiento": s["estructura"], "Nombre": s["nombre"],
-                                    "km": round(s["km"], 2), "Ritmo": ritmo(s["m"]["ritmo"])}
-                                   for s in lista.values()]), hide_index=True, width="stretch")
-        i = st.selectbox("Actividad a editar, descargar o borrar", list(lista),
-                         format_func=lambda k: f"{etiqueta(lista[k])} · {lista[k]['km']:.2f} km")
-        s = lista[i]
-        nombre = st.text_input("Nombre", s["nombre"], key=f"n{i}")
-        tipo = st.selectbox("Tipo", TIPOS, TIPOS.index(s["tipo"]), key=f"e{i}")
-        a, b = st.columns(2)
-        if a.button("Guardar cambios", key=f"s{i}"):
-            indice[i].update(nombre=nombre, tipo=tipo)
-            guardar_json("index.json", indice)
-            renombrar(s)
-            st.rerun()
-        if b.toggle("Preparar descarga", key=f"p{i}"):
-            data = store.bajar(ruta(i))
-            if data:
-                b.download_button("Descargar .FIT", data, nombre_fichero(i, s["dt"], s["tipo"], s["km"]), key=f"d{i}")
-        seguro = st.checkbox("Confirmo que quiero borrarlo", key=f"c{i}")
-        if st.button("Borrar", key=f"b{i}", disabled=not seguro):
-            fichero = ruta(i)
-            del indice[i]
-            guardar_json("index.json", indice)
-            store.borrar(fichero)
-            st.rerun()
+        semanas = sorted({lunes(s) for s in lista}, reverse=True)
+        def nombre_semana(d):
+            g = [s for s in lista if lunes(s) == d]
+            return (f"{d:%d/%m} – {d + timedelta(days=6):%d/%m/%Y} · {len(g)} ses. · "
+                    f"{sum(s['km'] for s in g):.1f} km · TRIMP {sum(s['total']['trimp'] for s in g):.0f}")
+        semana = st.selectbox("Semana", semanas, format_func=nombre_semana)
+        dia = None
+        for s in sorted((s for s in lista if lunes(s) == semana), key=lambda x: x["dt"]):
+            if s["dt"].date() != dia:
+                dia = s["dt"].date()
+                st.markdown(f"#### {DIAS[dia.weekday()]} {dia:%d/%m}")
+            (tarjeta_fuerza if s["tipo"] == "Fuerza" else tarjeta_actividad)(s)
 
     if no_running:
-        st.warning(f"Hay {len(no_running)} ficheros guardados que no son de running.")
+        st.warning(f"Hay {len(no_running)} ficheros guardados de otros deportes.")
         seguro = st.checkbox("Confirmo que quiero borrarlos")
         if st.button("Borrarlos de Supabase", disabled=not seguro):
             ficheros = [ruta(i) for i in no_running]
