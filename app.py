@@ -676,9 +676,9 @@ elif pagina == "Actividades":
 
     if pendientes:
         tabla = pd.DataFrame.from_dict(pendientes, orient="index")[["Archivo", "Fecha", "km", "Tipo"]]
-        firma = hashlib.sha1("".join(pendientes).encode()).hexdigest()[:8]
+        clave_lote = hashlib.sha1("".join(pendientes).encode()).hexdigest()[:8]
         editada = st.data_editor(
-            tabla, hide_index=True, key=f"lote_{firma}", disabled=["Archivo", "Fecha", "km"],
+            tabla, hide_index=True, key=f"lote_{clave_lote}", disabled=["Archivo", "Fecha", "km"],
             column_config={"Tipo": st.column_config.SelectboxColumn(options=TIPOS + ["Fuerza"], required=True)})
 
         if st.button(f"Guardar todos ({len(pendientes)})", type="primary"):
