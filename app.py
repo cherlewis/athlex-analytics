@@ -157,7 +157,7 @@ class NoEsRunning(ValueError):
 
 gym = []  # sesiones de fuerza, aparte para no mezclarlas con las métricas de carrera
 no_running = set()  # ids ya guardados que no son de running
-VERSION_RESUMEN = 6  # súbelo si cambias cómo se calculan las métricas
+VERSION_RESUMEN = 7  # súbelo si cambias cómo se calculan las métricas
 
 def parsear(data):
     rec, laps, ses = [], [], {}
@@ -329,7 +329,8 @@ def totales(df, vueltas):
     num_o_nada = lambda x: None if pd.isna(x) else float(x)
     return {"min": len(df) / 60, "fc": num_o_nada(df.fc.mean()), "w": num_o_nada(df.power.mean()),
             "trimp": float((r * 0.64 * np.exp(1.92 * r)).sum() / 60),  # fórmula de Banister
-            "parciales": [v["dur"] / 60 / v["km"] for v in vueltas if v["km"] >= 0.05]}
+            "parciales": [v["dur"] / 60 / v["km"] for v in vueltas if v["km"] >= 0.05],
+            "parciales_fc": [num_o_nada(tramo(df, v).fc.mean()) for v in vueltas if v["km"] >= 0.05]}
 
 def ritmo(x):
     if pd.isna(x) or not np.isfinite(x): return "–"
@@ -445,11 +446,12 @@ def tarjeta_actividad(s):
                     f":orange-badge[TRIMP {t['trimp']:.0f}]")
         st.caption(f"{s['dt']:%H:%M} · {s['estructura']} · {num(s['m']['temp'], '{:.0f} °C')}")
         st.markdown(f":green[**Real**] · {zona}")
-        st.markdown(f"{mmss(t['min'])} · {s['km']:.1f} km · {ritmo(t['min'] / s['km'] if s['km'] else np.nan)}/km · "
-                    f"{num(t['w'] or np.nan)} W · {num(t['fc'] or np.nan)} ppm")
-        p = t["parciales"]
-        if p:
-            st.caption("Vueltas " + " · ".join(ritmo(x) for x in p[:8]) + (f" · +{len(p) - 8}" if len(p) > 8 else ""))
+        st.markdown(f"{t['min']:.0f} min - {s['km']:.1f} km · "
+                    f"{ritmo(t['min'] / s['km'] if s['km'] else np.nan)} min/km · {num(t['w'] or np.nan)} W · "
+                    f"{num(t['fc'] or np.nan)} bpm · TRIMP {t['trimp']:.0f}")
+        if t["parciales"]:
+            st.caption("laps min/km  " + " · ".join(ritmo(x) for x in t["parciales"]))
+            st.caption("laps bpm  " + " · ".join(num(np.nan if x is None else x) for x in t["parciales_fc"]))
         if s.get("rpe") or s.get("sensacion"):
             st.markdown(f"**RPE {s.get('rpe') or '–'}/10** · {s.get('sensacion') or ''}")
         if s.get("notas"):
