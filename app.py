@@ -16,14 +16,16 @@ st.markdown("""<style>
 [data-testid="stMetric"]{background:#0f1d30;border:1px solid #1f3049;border-radius:14px;padding:14px}
 </style>""", unsafe_allow_html=True)
 
-VERSION_APP = "27/12 · sesión con pestañas"  # visible en el menú
+VERSION_APP = "27/12 · informe completo"  # visible en el menú
 TIPOS = ["Z2 corto", "Z2 tirada larga", "Umbral"]
 # Solo valores iniciales: todos se cambian en la pantalla Ajustes
-DEFECTO = {"fc_reposo": 50, "fc_max": 180, "fc_umbral": 155, "z2_min": 128, "z2_max": 142, "fc_max_valida": 190,
+DEFECTO = {"ritmo_z2_seg": 0, "ritmo_umbral_seg": 0, "fc_reposo": 50, "fc_max": 180, "fc_umbral": 155, "z2_min": 128, "z2_max": 142, "fc_max_valida": 190,
            "min_bloque": 5, "margen_umbral": 10, "min_larga": 55,
            "cal_z2": 10, "cal_serie": 2, "limite_deriva": 5.0,
            "temp_min": 5.0, "temp_max": 15.0, "pct_calor": 0.35, "pct_frio": 0.2}
 ETIQUETAS = {
+    "ritmo_z2_seg": "Ritmo objetivo Z2 (segundos por km; 6:30 = 390; 0 = sin definir)",
+    "ritmo_umbral_seg": "Ritmo umbral (segundos por km; 4:30 = 270; 0 = sin definir)",
     "fc_reposo": "FC en reposo (ppm, para TRIMP)", "fc_max": "FC máxima (ppm, para TRIMP)",
     "fc_umbral": "FC umbral (ppm)", "z2_min": "Zona 2: mínimo (ppm)", "z2_max": "Zona 2: máximo (ppm)",
     "fc_max_valida": "Descartar FC por encima de (ppm)", "min_bloque": "Duración mínima de un bloque (min)",
@@ -387,7 +389,7 @@ def detalle(i, fc_max):
 
 def firma(e):
     """Cambia cuando hay que recalcular el resumen de una sesión."""
-    partes = [VERSION_RESUMEN, cfg, {k: v for k, v in e.items() if k not in ("nombre", "fichero", "rpe", "sensacion", "notas")}]
+    partes = [VERSION_RESUMEN, {k: v for k, v in cfg.items() if not k.startswith("ritmo_")}, {k: v for k, v in e.items() if k not in ("nombre", "fichero", "rpe", "sensacion", "notas")}]
     return hashlib.sha1(json.dumps(partes, sort_keys=True).encode()).hexdigest()[:12]
 
 def calcular(i):
@@ -531,6 +533,161 @@ def pestana_sesion(s):
         with st.container(border=True):
             st.markdown(f":orange[**{fase}**] &nbsp; {v['km']:.2f} km · {mmss(v['dur'] / 60)}")
             st.caption(f"Zona: {zona_fc(fc)[1]} · Ritmo: {ritmo(r)} /km · FC: {num(fc)} ppm")
+
+def tabla(filas):
+    st.dataframe(pd.DataFrame(filas), hide_index=True, width="stretch")
+
+def medidas(x):
+    """(ritmo min/km, FC media, EF en m/min por pulsación) de un tramo."""
+    x = x[x.v > 0.5].dropna(subset=["fc"])
+    if x.empty: return np.nan, np.nan, np.nan
+    return 1000 / x.v.mean() / 60, x.fc.mean(), ef(x)
+
+def curva_pulso(x):
+    st.subheader("La forma de la curva de pulso")
+    fc = x.fc.rolling(30, min_periods=10).mean().to_numpy()
+    if len(x) < 480 or not np.isfinite(fc).any():
+        st.caption("Hace falta un bloque de al menos 8 minutos.")
+        return
+    meseta = int(np.argmax(fc >= np.nanmedian(fc) - 3))
+    entrada, salida = float(fc[meseta]), float(x.fc.iloc[-120:].mean())
+    # Codo: punto a partir del cual la pendiente se dispara y el ritmo cae
+    y = x.iloc[meseta:].dropna(subset=["fc", "v"])
+    codo, mejor = None, np.inf
+    t = y.t.to_numpy() / 60
+    for c in range(180, len(y) - 180, 30):
+        a, b = np.polyfit(t[:c], y.fc.iloc[:c], 1), np.polyfit(t[c:], y.fc.iloc[c:], 1)
+        error = (((np.polyval(a, t[:c]) - y.fc.iloc[:c]) ** 2).sum()
+                 + ((np.polyval(b, t[c:]) - y.fc.iloc[c:]) ** 2).sum())
+        if (b[0] > 1 and b[0] - a[0] > 0.8 and y.v.iloc[c:].mean() < y.v.iloc[:c].mean() * 0.99
+                and error < mejor):
+            codo, mejor = (y.t.iloc[c] - x.t.iloc[0]) / 60, error
+    tabla([
+        {"Indicador": "FC de entrada al bloque", "Valor": f"{entrada:.0f} ppm", "Lectura": f"Meseta en ~{meseta / 60:.0f} min"},
+        {"Indicador": "FC de salida del bloque", "Valor": f"{salida:.0f} ppm", "Lectura": "–"},
+        {"Indicador": "Deriva total", "Valor": f"{salida - entrada:+.0f} ppm en {mmss((len(x) - meseta) / 60)}",
+         "Lectura": "Progresión suave" if codo is None else "Se dispara al final"},
+        {"Indicador": "Codo detectado", "Valor": "Ninguno" if codo is None else f"Minuto {codo:.0f}",
+         "Lectura": "Esfuerzo bajo control" if codo is None else "Ahí está hoy tu límite a ese ritmo"}])
+
+def desacople(x):
+    st.subheader("Cardiac drift: la métrica central")
+    m = len(x) // 2
+    mitades = [medidas(x.iloc[:m]), medidas(x.iloc[m:])]
+    tabla([{"Mitad": n, "Ritmo": ritmo(r) + " /km", "m/min": num(1000 / r, "{:.1f}"), "FC": num(fc, "{:.1f}"),
+            "EF": num(e, "{:.3f}")} for n, (r, fc, e) in zip(["1ª", "2ª"], mitades)])
+    d = (mitades[0][2] - mitades[1][2]) / mitades[0][2] * 100
+    if pd.notna(d):
+        lectura = ("Sostienes el esfuerzo: ritmo asimilable." if d < 5 else
+                   "Zona límite: en el techo de lo sostenible hoy." if d <= 8 else
+                   "Ritmo excesivo para tu estado actual.")
+        st.info(f"Desacople: **{d:.1f} %**. {lectura}")
+    st.caption("Referencia: menos de 5 % bien; 5-8 % límite; más de 8 % excesivo. Usa el bloque completo, "
+               "así que puede diferir de la deriva de Análisis, que ignora el inicio.")
+
+def eficiencia_km(x, antes, despues):
+    st.subheader("Eficiencia aeróbica")
+    st.markdown("**Kilómetro a kilómetro dentro del bloque**")
+    kms = [(r, fc, 1000 / r / fc) for r, fc, dur in parciales_km(x) if dur / r >= 0.5]
+    ref = kms[1][2] if len(kms) > 1 else None
+    tabla([{"Km": n, "Ritmo": ritmo(r), "FC": num(fc), "EF": num(e, "{:.3f}"),
+            "Var. vs km 2": "FC aún subiendo" if n == 1 else "referencia" if n == 2 else
+            f"{(e / ref - 1) * 100:+.1f} %"} for n, (r, fc, e) in enumerate(kms, 1)])
+    st.markdown("**Calentamiento contra vuelta a la calma, a ritmo equivalente**")
+    pares = [(a, b) for a in parciales_km(antes) for b in parciales_km(despues)
+             if a[2] / a[0] >= 0.5 and b[2] / b[0] >= 0.5] if len(antes) and len(despues) else []
+    if not pares:
+        st.caption("No hay calentamiento y vuelta a la calma de al menos medio kilómetro para comparar.")
+        return
+    a, b = min(pares, key=lambda q: abs(q[0][0] - q[1][0]))
+    tabla([{"Tramo": n, "Ritmo": ritmo(q[0]), "FC": num(q[1]), "EF": num(1000 / q[0] / q[1], "{:.3f}")}
+           for n, q in (("Calentamiento", a), ("Vuelta a la calma", b))])
+    if abs(a[0] - b[0]) > 0.5:
+        st.caption("Los ritmos difieren más de 30 s/km: la comparación es poco fiable.")
+    else:
+        st.info(f"Diferencia de EF: {(a[0] * a[1] / (b[0] * b[1]) - 1) * 100:+.1f} %")
+
+def mapa_eficiencia(s, bloques):
+    st.subheader("Lap Efficiency: el mapa de la sesión")
+    puntos = [p for x in bloques for p in parciales_km(x) if p[2] / p[0] >= 0.5 and pd.notna(p[1])]
+    if len(puntos) < 3:
+        st.caption("Hacen falta al menos 3 kilómetros de trabajo.")
+        return
+    r, fc = np.array([p[0] for p in puntos]), np.array([p[1] for p in puntos])
+    fig = px.scatter(x=r, y=fc, color=list(range(len(r))), color_continuous_scale="Turbo",
+                     labels={"x": "Ritmo (más rápido →)", "y": "FC (ppm)"})
+    fig.update_traces(marker_size=14, customdata=[ritmo(v) for v in r],
+                      hovertemplate="%{customdata} /km · %{y:.0f} ppm<extra></extra>")
+    fig.update_layout(coloraxis_showscale=False)
+    fig.update_xaxes(autorange="reversed")
+    eje_ritmo(fig, r.min(), r.max())
+    grafica(fig, key=f"mapa{s['id']}")
+    forma = ("Estirada en horizontal: ritmo irregular, bloque poco analizable." if r.std() * 60 >= 10 else
+             "Estirada en vertical: el pulso sube sin ganar velocidad." if fc.std() >= 4 else
+             "Racimo compacto: control de ritmo y de esfuerzo.")
+    tercio = max(len(r) // 3, 1)
+    eficiencia = 1000 / r / fc
+    if eficiencia[-tercio:].mean() > eficiencia[:tercio].mean() * 1.01:
+        forma += " Terminaste más eficiente de lo que empezaste."
+    st.info(forma)
+    tabla([{"Tramo": n, "Ritmo": ritmo(m[0]), "FC": num(m[1]), "EF": num(m[2], "{:.3f}")}
+           for n, m in enumerate((medidas(x) for x in bloques), 1)])
+
+def contraste(s, bloques, antes, despues):
+    st.subheader("Contraste con tu perfil")
+    umbral = s["tipo"] == "Umbral"
+    z2 = (cfg["z2_min"], cfg["z2_max"])
+    calidad = (cfg["fc_umbral"] - cfg["margen_umbral"], cfg["fc_umbral"] + 5) if umbral else z2
+    objetivo = cfg["ritmo_umbral_seg" if umbral else "ritmo_z2_seg"] / 60
+    st.markdown("**Objetivo contra ejecutado**")
+    filas = []
+    partes = [("Calentamiento", antes, z2, 0)] + [(f"Trabajo {n}", x, calidad, objetivo)
+                                                  for n, x in enumerate(bloques, 1)] + [("Vuelta a la calma", despues, z2, 0)]
+    for nombre, x, (lo, hi), obj in partes:
+        r, fc, _ = medidas(x)
+        if pd.notna(fc):
+            filas.append({"Bloque": nombre, "Ritmo objetivo": ritmo(obj) if obj else "–", "Ritmo real": ritmo(r),
+                          "FC objetivo": f"{lo}-{hi}", "FC real": f"{fc:.0f}",
+                          "FC": "✅" if lo <= fc <= hi else "⬇️ baja" if fc < lo else "⬆️ alta"})
+    tabla(filas)
+    st.caption("Los objetivos salen de tus zonas y ritmos de Ajustes, no de un plan de cada día.")
+    st.markdown("**Sesión contra referencias del perfil**")
+    trabajo = pd.concat(bloques)
+    r, fc, _ = medidas(trabajo)
+    pico = s["df"].fc.max()
+    bien = lambda ok: "Coherente" if ok else "Revisar"
+    ref = [{"Referencia": "FC máxima", "Perfil": f"{cfg['fc_max']} ppm", "Sesión": f"{num(pico)} ppm",
+            "Veredicto": bien(pico <= cfg["fc_max"])},
+           {"Referencia": "FC umbral" if umbral else "Zona 2",
+            "Perfil": f"{cfg['fc_umbral']} ppm" if umbral else f"{z2[0]}-{z2[1]} ppm",
+            "Sesión": f"{num(fc)} ppm, {len(trabajo) / 60:.0f} min", "Veredicto": bien(calidad[0] <= fc <= calidad[1])}]
+    if objetivo:
+        ref.append({"Referencia": "Ritmo", "Perfil": ritmo(objetivo), "Sesión": ritmo(r),
+                    "Veredicto": bien(abs(r - objetivo) * 60 <= 10)})
+    lo, hi = {"Umbral": (7, 8), "Z2 corto": (2, 4), "Z2 tirada larga": (3, 5)}[s["tipo"]]
+    rpe = s.get("rpe")
+    ref.append({"Referencia": "RPE", "Perfil": f"{lo}-{hi} esperado", "Sesión": f"{rpe}/10" if rpe else "sin anotar",
+                "Veredicto": bien(lo <= rpe <= hi) if rpe else "–"})
+    tabla(ref)
+
+def informe(s):
+    df, v = s["df"], s["vueltas"]
+    ids = [k for k in s["trabajo_ids"] if k < len(v)]
+    bloques = [tramo(df, v[k]) for k in ids]
+    if not bloques:
+        st.info("Marca los bloques de trabajo en Análisis → Vueltas para generar el informe.")
+        return
+    antes = df[df.t < v[min(ids)]["ini"]]
+    despues = df[df.t >= v[max(ids)]["ini"] + v[max(ids)]["dur"]]
+    n = 0
+    if len(bloques) > 1:
+        n = st.selectbox("Bloque a analizar", range(len(bloques)), format_func=lambda k: f"Trabajo {k + 1}",
+                         key=f"inf{s['id']}")
+    curva_pulso(bloques[n])
+    desacople(bloques[n])
+    eficiencia_km(bloques[n], antes, despues)
+    mapa_eficiencia(s, bloques)
+    contraste(s, bloques, antes, despues)
 
 def tarjeta_actividad(s):
     i, t = s["id"], s["total"]
@@ -692,10 +849,10 @@ def mostrar_resumen(s, anteriores):
     if frases:
         st.info("\n".join(f"- {f}" for f in frases))
 
-def grafica(fig):
+def grafica(fig, key=None):
     fig.update_layout(template="plotly_dark", paper_bgcolor="rgba(0,0,0,0)",
                       plot_bgcolor="rgba(0,0,0,0)", margin=dict(l=0, r=0, t=30, b=0))
-    st.plotly_chart(fig, width="stretch")
+    st.plotly_chart(fig, width="stretch", key=key)
 
 # ---------- Pantallas ----------
 MENU = {"Inicio": "home", "Actividades": "folder", "Sesión": "directions_run",
@@ -937,6 +1094,7 @@ else:
             if s.get("rpe") or s.get("sensacion"):
                 st.markdown(f"**RPE {s.get('rpe') or '–'}/10** · {s.get('sensacion') or ''}")
             st.write(s.get("notas") or "Sin comentarios. Puedes añadirlos en Actividades → Editar.")
+            informe(s)
         with t_analisis:
             tarjetas(s)
             with st.expander("Temperatura real (si el reloj marcó de más)"):
