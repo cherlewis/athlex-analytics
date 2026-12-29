@@ -16,7 +16,7 @@ st.markdown("""<style>
 [data-testid="stMetric"]{background:#0f1d30;border:1px solid #1f3049;border-radius:14px;padding:14px}
 </style>""", unsafe_allow_html=True)
 
-VERSION_APP = "27/12 · informe completo"  # visible en el menú
+VERSION_APP = "29/12 · fuerza"  # visible en el menú
 TIPOS = ["Z2 corto", "Z2 tirada larga", "Umbral"]
 # Solo valores iniciales: todos se cambian en la pantalla Ajustes
 DEFECTO = {"ritmo_z2_seg": 0, "ritmo_umbral_seg": 0, "fc_reposo": 50, "fc_max": 180, "fc_umbral": 155, "z2_min": 128, "z2_max": 142, "fc_max_valida": 190,
@@ -133,7 +133,8 @@ except Exception as e:
 SIGLAS = {"Fuerza": "Fuerza", "Z2 corto": "Z2-corto", "Z2 tirada larga": "Z2-larga", "Umbral": "Umbral"}
 
 def nombre_fichero(i, fecha, tipo, km):  # el id final evita que dos se llamen igual
-    return f"{fecha:%Y-%m-%d_%H%M}_{SIGLAS[tipo]}_{km:.1f}km_{i}.fit"
+    distancia = "" if tipo == "Fuerza" else f"_{km:.1f}km"
+    return f"{fecha:%Y-%m-%d_%H%M}_{SIGLAS[tipo]}{distancia}_{i}.fit"
 
 def ruta(i):
     return "fit/" + (indice.get(i, {}).get("fichero") or f"{i}.fit")
