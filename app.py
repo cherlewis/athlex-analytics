@@ -16,7 +16,7 @@ st.markdown("""<style>
 [data-testid="stMetric"]{background:#0f1d30;border:1px solid #1f3049;border-radius:14px;padding:14px}
 </style>""", unsafe_allow_html=True)
 
-VERSION_APP = "29/12 · ejercicios"  # visible en el menú
+VERSION_APP = "29/12 · catálogo"  # visible en el menú
 TIPOS = ["Z2 corto", "Z2 tirada larga", "Umbral"]
 # Solo valores iniciales: todos se cambian en la pantalla Ajustes
 DEFECTO = {"ritmo_z2_seg": 0, "ritmo_umbral_seg": 0, "fc_reposo": 50, "fc_max": 180, "fc_umbral": 155, "z2_min": 128, "z2_max": 142, "fc_max_valida": 190,
@@ -199,9 +199,11 @@ EJERCICIOS = {"crunch": "Abdominales", "squat": "Sentadilla", "lunge": "Zancada"
               "hip_stability": "Estabilidad de cadera", "triceps_extension": "Tríceps", "flye": "Aperturas",
               "lateral_raise": "Elevación lateral", "total_body": "Cuerpo completo"}
 
-# (categoría, variante) del SDK FIT -> nombre concreto
-VARIANTES = {("crunch", 33): "Extensiones de pierna", ("calf_raise", 18): "Elevación de gemelos de pie",
-             ("squat", 0): "Prensa de piernas"}
+# Catálogo "categoría:variante" -> nombre, generado del SDK FIT (va junto a app.py)
+try:
+    CATALOGO = json.loads((Path(__file__).parent / "ejercicios_fit.json").read_text(encoding="utf-8"))
+except FileNotFoundError:
+    CATALOGO = {}
 
 def nombre_ejercicio(clave, propios):
     """Nombre escrito por ti; si no, el de la variante del reloj; si no, el grupo."""
@@ -209,8 +211,8 @@ def nombre_ejercicio(clave, propios):
     sub = int(sub) if sub.isdigit() else None
     if propios.get(clave):
         return propios[clave]
-    if (cat, sub) in VARIANTES:
-        return VARIANTES[(cat, sub)]
+    if sub is not None and clave in CATALOGO:
+        return CATALOGO[clave]
     base = EJERCICIOS.get(cat, cat.replace("_", " ").capitalize() if cat else "Otro ejercicio")
     return base if sub is None else f"{base} (variante {sub})"
 
