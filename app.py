@@ -16,7 +16,7 @@ st.markdown("""<style>
 [data-testid="stMetric"]{background:#0f1d30;border:1px solid #1f3049;border-radius:14px;padding:14px}
 </style>""", unsafe_allow_html=True)
 
-VERSION_APP = "29/12 · fuerza"  # visible en el menú
+VERSION_APP = "29/12 · ejercicios"  # visible en el menú
 TIPOS = ["Z2 corto", "Z2 tirada larga", "Umbral"]
 # Solo valores iniciales: todos se cambian en la pantalla Ajustes
 DEFECTO = {"ritmo_z2_seg": 0, "ritmo_umbral_seg": 0, "fc_reposo": 50, "fc_max": 180, "fc_umbral": 155, "z2_min": 128, "z2_max": 142, "fc_max_valida": 190,
@@ -161,7 +161,7 @@ class NoEsRunning(ValueError):
 
 gym = []  # sesiones de fuerza, aparte para no mezclarlas con las métricas de carrera
 no_running = set()  # ids ya guardados que no son de running
-VERSION_RESUMEN = 9  # súbelo si cambias cómo se calculan las métricas
+VERSION_RESUMEN = 10  # súbelo si cambias cómo se calculan las métricas
 
 def parsear(data):
     rec, laps, ses = [], [], {}
@@ -199,6 +199,21 @@ EJERCICIOS = {"crunch": "Abdominales", "squat": "Sentadilla", "lunge": "Zancada"
               "hip_stability": "Estabilidad de cadera", "triceps_extension": "Tríceps", "flye": "Aperturas",
               "lateral_raise": "Elevación lateral", "total_body": "Cuerpo completo"}
 
+# (categoría, variante) del SDK FIT -> nombre concreto
+VARIANTES = {("crunch", 33): "Extensiones de pierna", ("calf_raise", 18): "Elevación de gemelos de pie",
+             ("squat", 0): "Prensa de piernas"}
+
+def nombre_ejercicio(clave, propios):
+    """Nombre escrito por ti; si no, el de la variante del reloj; si no, el grupo."""
+    cat, _, sub = clave.partition(":")
+    sub = int(sub) if sub.isdigit() else None
+    if propios.get(clave):
+        return propios[clave]
+    if (cat, sub) in VARIANTES:
+        return VARIANTES[(cat, sub)]
+    base = EJERCICIOS.get(cat, cat.replace("_", " ").capitalize() if cat else "Otro ejercicio")
+    return base if sub is None else f"{base} (variante {sub})"
+
 def leer_fuerza(data):
     """Resumen de un .FIT de fuerza, o None si es otro deporte."""
     ses, series, fcs = {}, [], []
@@ -215,10 +230,10 @@ def leer_fuerza(data):
     for x in series:
         if x.get("set_type") != "active":
             continue
-        cat = x.get("category")
-        cat = next((c for c in cat if c is not None), None) if isinstance(cat, (tuple, list)) else cat
-        nombre = EJERCICIOS.get(cat, str(cat).replace("_", " ").capitalize() if isinstance(cat, str) else "Otro ejercicio")
-        ejercicios.setdefault(nombre, []).append([x.get("repetitions"), x.get("weight")])
+        primero = lambda v: next((c for c in v if c is not None), None) if isinstance(v, (tuple, list)) else v
+        cat, sub = primero(x.get("category")), primero(x.get("category_subtype"))
+        clave = f"{cat if isinstance(cat, str) else ''}:{'' if sub is None else sub}"
+        ejercicios.setdefault(clave, []).append([x.get("repetitions"), x.get("weight"), x.get("duration")])
     fc = np.array(fcs, dtype=float)
     r = np.clip((fc - cfg["fc_reposo"]) / max(cfg["fc_max"] - cfg["fc_reposo"], 1), 0, 1)
     return {"fecha": pd.Timestamp(ses["start_time"]).tz_convert("Europe/Madrid").isoformat(),
@@ -390,7 +405,7 @@ def detalle(i, fc_max):
 
 def firma(e):
     """Cambia cuando hay que recalcular el resumen de una sesión."""
-    partes = [VERSION_RESUMEN, {k: v for k, v in cfg.items() if not k.startswith("ritmo_")}, {k: v for k, v in e.items() if k not in ("nombre", "fichero", "rpe", "sensacion", "notas")}]
+    partes = [VERSION_RESUMEN, {k: v for k, v in cfg.items() if not k.startswith("ritmo_")}, {k: v for k, v in e.items() if k not in ("nombre", "fichero", "rpe", "sensacion", "notas", "nombres_ej")}]
     return hashlib.sha1(json.dumps(partes, sort_keys=True).encode()).hexdigest()[:12]
 
 def calcular(i):
@@ -745,17 +760,21 @@ def tarjeta_fuerza(s):
     i, t = s["id"], s["total"]
     nombre = re.sub(r"[\s_-]*\d{8,}.*$", "", s["nombre"]) or "Fuerza"
     series = sum(len(v) for v in t["ejercicios"].values())
-    kilos = sum((r or 0) * (w or 0) for v in t["ejercicios"].values() for r, w in v)
+    kilos = sum((r or 0) * (w or 0) for v in t["ejercicios"].values() for r, w, _ in v)
     with st.container(border=True):
         st.markdown(f"🟣 **{nombre}** &nbsp; {t['min']:.0f} min &nbsp; :orange-badge[TRIMP {t['trimp']:.0f}]")
         st.caption(f"{s['dt']:%H:%M} · fuerza · {len(t['ejercicios'])} ejercicios · {series} series")
         st.markdown(f":green[**Real**] · {mmss(t['min'])} · {num(t['fc'] or np.nan)} ppm · "
                     f"{num(t['kcal'] or np.nan)} kcal · {kilos:.0f} kg movidos")
-        for ejercicio, v in t["ejercicios"].items():
-            reps = "/".join(str(r or "–") for r, _ in v)
-            pesos = sorted({w for _, w in v if w})
+        propios = {**leer_json("ejercicios.json"), **s.get("nombres_ej", {})}
+        for clave, v in t["ejercicios"].items():
+            reps = "/".join(str(r or "–") for r, _, _ in v)
+            pesos = sorted({w for _, w, _ in v if w})
             peso = f" · {'–'.join(f'{w:g}' for w in pesos)} kg" if pesos else ""
-            st.caption(f"{ejercicio}: {len(v)} series · {reps} reps{peso}")
+            tiempos = [d / 60 for _, _, d in v if d]
+            tiempo = (f" · tiempo {mmss(sum(tiempos))} ({' / '.join(mmss(d) for d in tiempos)})"
+                      if tiempos else "")
+            st.caption(f"**{nombre_ejercicio(clave, propios)}**: {len(v)} series · {reps} reps{peso}{tiempo}")
         if s.get("rpe") or s.get("sensacion"):
             st.markdown(f"**RPE {s.get('rpe') or '–'}/10** · {s.get('sensacion') or ''}")
         if s.get("notas"):
@@ -767,8 +786,17 @@ def tarjeta_fuerza(s):
             sen = st.selectbox("Sensaciones", SENSACIONES,
                                SENSACIONES.index(s.get("sensacion") or "–"), key=f"q{i}")
             notas = st.text_area("Comentarios", s.get("notas", ""), key=f"o{i}")
+            st.markdown("**Nombres de los ejercicios**")
+            nombres = {clave: st.text_input(nombre_ejercicio(clave, {}), nombre_ejercicio(clave, propios),
+                                            key=f"ej{i}{clave}") for clave in t["ejercicios"]}
             if st.button("Guardar cambios", key=f"s{i}", type="primary"):
                 indice[i].update(nombre=nuevo, rpe=rpe, notas=notas, sensacion=None if sen == "–" else sen)
+                cambiados = {k: v.strip() for k, v in nombres.items() if v.strip() != nombre_ejercicio(k, propios)}
+                indice[i]["nombres_ej"] = {**s.get("nombres_ej", {}), **cambiados}
+                # con variante identificada, el nombre vale también para otras sesiones
+                generales = {k: v for k, v in cambiados.items() if not k.endswith(":")}
+                if generales:
+                    guardar_json("ejercicios.json", {**leer_json("ejercicios.json"), **generales})
                 guardar_json("index.json", indice)
                 st.rerun()
             seguro = st.checkbox("Confirmo que quiero borrarlo", key=f"c{i}")
